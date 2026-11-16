@@ -987,4 +987,228 @@ router.post("/admin-register", upload.single("paymentScreenshot"), async (req, r
   }
 });
 
+// ========================================================
+// 9. GET /api/diwali/scores
+// Fetch all contestants with scores, ranks, stats & filters
+// ========================================================
+router.get("/scores", async (req, res) => {
+  try {
+    const { category, search, scoredOnly, sortBy = "total_score" } = req.query;
+
+    let query = `
+      SELECT 
+        id, registration_id, token, name, age, gender, state, district,
+        phone, email, instagram_profile, sweet_name, category,
+        ingredients, payment_screenshot, submission_url, status,
+        COALESCE(score_creativity, 0) as score_creativity,
+        COALESCE(score_innovation, 0) as score_innovation,
+        COALESCE(score_presentation, 0) as score_presentation,
+        COALESCE(score_clarity, 0) as score_clarity,
+        COALESCE(score_overall, 0) as score_overall,
+        COALESCE(total_score, 0) as total_score,
+        score_notes, scored_by, scored_at, created_at,
+        DENSE_RANK() OVER (
+          PARTITION BY category 
+          ORDER BY COALESCE(total_score, 0) DESC, COALESCE(scored_at, created_at) ASC
+        ) as category_rank,
+        DENSE_RANK() OVER (
+          ORDER BY COALESCE(total_score, 0) DESC, COALESCE(scored_at, created_at) ASC
+        ) as overall_rank
+      FROM diwali_registrations
+      WHERE 1=1
+    `;
+
+    const values = [];
+
+    if (category && category !== "All") {
+      values.push(category);
+      query += ` AND category = $${values.length}`;
+    }
+
+    if (search && search.trim()) {
+      values.push(`%${search.trim()}%`);
+      const idx = values.length;
+      query += ` AND (name ILIKE $${idx} OR token ILIKE $${idx} OR sweet_name ILIKE $${idx} OR phone ILIKE $${idx} OR district ILIKE $${idx})`;
+    }
+
+    if (scoredOnly === "true") {
+      query += ` AND (total_score > 0 OR scored_at IS NOT NULL)`;
+    } else if (scoredOnly === "false") {
+      query += ` AND (total_score IS NULL OR total_score = 0) AND scored_at IS NULL`;
+    }
+
+    if (sortBy === "token") {
+      query += ` ORDER BY token ASC NULLS LAST, id ASC`;
+    } else if (sortBy === "name") {
+      query += ` ORDER BY name ASC`;
+    } else if (sortBy === "scored_at") {
+      query += ` ORDER BY scored_at DESC NULLS LAST, total_score DESC`;
+    } else {
+      query += ` ORDER BY COALESCE(total_score, 0) DESC, token ASC NULLS LAST`;
+    }
+
+    const result = await pool.query(query, values);
+
+    // Compute summary stats
+    const statsQuery = `
+      SELECT 
+        COUNT(*)::int as total_contestants,
+        COUNT(CASE WHEN total_score > 0 OR scored_at IS NOT NULL THEN 1 END)::int as scored_contestants,
+        COUNT(CASE WHEN (total_score IS NULL OR total_score = 0) AND scored_at IS NULL THEN 1 END)::int as pending_score,
+        COUNT(CASE WHEN category ILIKE '%Photo%' THEN 1 END)::int as total_photo,
+        COUNT(CASE WHEN category ILIKE '%Photo%' AND (total_score > 0 OR scored_at IS NOT NULL) THEN 1 END)::int as scored_photo,
+        COUNT(CASE WHEN category ILIKE '%Reel%' THEN 1 END)::int as total_reel,
+        COUNT(CASE WHEN category ILIKE '%Reel%' AND (total_score > 0 OR scored_at IS NOT NULL) THEN 1 END)::int as scored_reel,
+        ROUND(AVG(CASE WHEN total_score > 0 THEN total_score END), 2) as avg_score,
+        COALESCE(MAX(CASE WHEN category ILIKE '%Photo%' THEN total_score END), 0) as top_photo_score,
+        COALESCE(MAX(CASE WHEN category ILIKE '%Reel%' THEN total_score END), 0) as top_reel_score
+      FROM diwali_registrations;
+    `;
+    const statsResult = await pool.query(statsQuery);
+
+    res.json({
+      success: true,
+      data: result.rows,
+      stats: statsResult.rows[0] || {},
+    });
+  } catch (error) {
+    console.error("Fetch diwali scores error:", error);
+    res.status(500).json({
+      success: false,
+      message: "Failed to fetch contestant scorecard data",
+      error: error.message,
+    });
+  }
+});
+
+// ========================================================
+// 10. PUT /api/diwali/score/:id
+// Score a participant across 5 judging criteria (Max 20 each, Total 100)
+// ========================================================
+router.put("/score/:id", async (req, res) => {
+  try {
+    const regId = req.params.id;
+    const {
+      scoreCreativity = 0,
+      scoreInnovation = 0,
+      scorePresentation = 0,
+      scoreClarity = 0,
+      scoreOverall = 0,
+      scoreNotes = "",
+      scoredBy = "Admin",
+    } = req.body;
+
+    const clamp = (val) => {
+      const n = parseFloat(val) || 0;
+      return Math.min(20, Math.max(0, parseFloat(n.toFixed(2))));
+    };
+
+    const c = clamp(scoreCreativity);
+    const inn = clamp(scoreInnovation);
+    const p = clamp(scorePresentation);
+    const cl = clamp(scoreClarity);
+    const o = clamp(scoreOverall);
+    const total = parseFloat((c + inn + p + cl + o).toFixed(2));
+
+    const checkRes = await pool.query(
+      "SELECT id, name, token, category, sweet_name FROM diwali_registrations WHERE id = $1",
+      [regId]
+    );
+
+    if (checkRes.rows.length === 0) {
+      return res.status(404).json({
+        success: false,
+        message: "Participant not found",
+      });
+    }
+
+    const updateQuery = `
+      UPDATE diwali_registrations
+      SET score_creativity = $1,
+          score_innovation = $2,
+          score_presentation = $3,
+          score_clarity = $4,
+          score_overall = $5,
+          total_score = $6,
+          score_notes = $7,
+          scored_by = $8,
+          scored_at = CURRENT_TIMESTAMP,
+          updated_at = CURRENT_TIMESTAMP
+      WHERE id = $9
+      RETURNING *;
+    `;
+
+    const updateRes = await pool.query(updateQuery, [
+      c,
+      inn,
+      p,
+      cl,
+      o,
+      total,
+      scoreNotes ? scoreNotes.trim() : null,
+      (scoredBy || "Admin").trim(),
+      regId,
+    ]);
+
+    res.json({
+      success: true,
+      message: `Score updated successfully for ${checkRes.rows[0].name} (Total: ${total}/100)`,
+      data: updateRes.rows[0],
+    });
+  } catch (error) {
+    console.error("Update participant score error:", error);
+    res.status(500).json({
+      success: false,
+      message: "Failed to update participant score",
+      error: error.message,
+    });
+  }
+});
+
+// ========================================================
+// 11. DELETE /api/diwali/score/:id
+// Reset/Clear score for a participant
+// ========================================================
+router.delete("/score/:id", async (req, res) => {
+  try {
+    const regId = req.params.id;
+    const updateRes = await pool.query(
+      `UPDATE diwali_registrations
+       SET score_creativity = 0,
+           score_innovation = 0,
+           score_presentation = 0,
+           score_clarity = 0,
+           score_overall = 0,
+           total_score = 0,
+           score_notes = NULL,
+           scored_by = NULL,
+           scored_at = NULL,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = $1
+       RETURNING *;`,
+      [regId]
+    );
+
+    if (updateRes.rows.length === 0) {
+      return res.status(404).json({
+        success: false,
+        message: "Participant not found",
+      });
+    }
+
+    res.json({
+      success: true,
+      message: `Score reset successfully for ${updateRes.rows[0].name}`,
+      data: updateRes.rows[0],
+    });
+  } catch (error) {
+    console.error("Reset score error:", error);
+    res.status(500).json({
+      success: false,
+      message: "Failed to reset score",
+      error: error.message,
+    });
+  }
+});
+
 module.exports = router;

@@ -55,6 +55,18 @@ async function initPostgres() {
       );
 
       ALTER TABLE diwali_registrations ADD COLUMN IF NOT EXISTS submission_url VARCHAR(500);
+      ALTER TABLE diwali_registrations ADD COLUMN IF NOT EXISTS score_creativity NUMERIC(5,2) DEFAULT 0;
+      ALTER TABLE diwali_registrations ADD COLUMN IF NOT EXISTS score_innovation NUMERIC(5,2) DEFAULT 0;
+      ALTER TABLE diwali_registrations ADD COLUMN IF NOT EXISTS score_presentation NUMERIC(5,2) DEFAULT 0;
+      ALTER TABLE diwali_registrations ADD COLUMN IF NOT EXISTS score_clarity NUMERIC(5,2) DEFAULT 0;
+      ALTER TABLE diwali_registrations ADD COLUMN IF NOT EXISTS score_overall NUMERIC(5,2) DEFAULT 0;
+      ALTER TABLE diwali_registrations ADD COLUMN IF NOT EXISTS total_score NUMERIC(5,2) DEFAULT 0;
+      ALTER TABLE diwali_registrations ADD COLUMN IF NOT EXISTS score_notes TEXT;
+      ALTER TABLE diwali_registrations ADD COLUMN IF NOT EXISTS scored_by VARCHAR(255);
+      ALTER TABLE diwali_registrations ADD COLUMN IF NOT EXISTS scored_at TIMESTAMP;
+
+      CREATE INDEX IF NOT EXISTS idx_diwali_total_score ON diwali_registrations(total_score DESC);
+      CREATE INDEX IF NOT EXISTS idx_diwali_category ON diwali_registrations(category);
 
       CREATE INDEX IF NOT EXISTS idx_diwali_phone ON diwali_registrations(phone);
       CREATE INDEX IF NOT EXISTS idx_diwali_email ON diwali_registrations(email);
