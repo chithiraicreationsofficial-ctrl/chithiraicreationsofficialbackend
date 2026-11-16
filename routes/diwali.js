@@ -85,18 +85,9 @@ const persistPaymentFile = async (file) => {
 
 // ========================================================
 // 1. POST /api/diwali/register
-// Public Registration (CLOSED ON 15 NOV 2026)
+// Public Registration with Duplicate Check & Screenshot Upload
 // ========================================================
 router.post("/register", upload.single("paymentScreenshot"), async (req, res) => {
-  // Public contest registration officially closed on 15 Nov 2026
-  if (req.file) {
-    fs.unlink(req.file.path, () => {});
-  }
-  return res.status(403).json({
-    success: false,
-    message: "Contest registrations are now officially closed (ended on 15 Nov 2026). All registered participants can submit their contest videos and photos until 22 Nov 2026.",
-  });
-
   try {
     const {
       name,
