@@ -148,7 +148,7 @@ const adminAuth = async (req, res, next) => {
       }
 
       // Check if it's a legacy admin token
-      if (decoded.role !== "admin" && decoded.role !== "super_admin") {
+      if (decoded.role !== "admin" && decoded.role !== "super_admin" && decoded.role !== "chef" && decoded.role !== "support") {
         return res.status(200).json({
           success: false,
           message: "Access denied. Admin privileges required.",
