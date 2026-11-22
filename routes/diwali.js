@@ -85,9 +85,27 @@ const persistPaymentFile = async (file) => {
 
 // ========================================================
 // 1. POST /api/diwali/register
-// Public Registration with Duplicate Check & Screenshot Upload
+// Public Registration Officially Closed - Submissions Ended 22 Nov 2026
 // ========================================================
 router.post("/register", upload.single("paymentScreenshot"), async (req, res) => {
+  try {
+    if (req.file) fs.unlink(req.file.path, () => {});
+    return res.status(403).json({
+      success: false,
+      message:
+        "Contest registration is officially closed! Video & photo submissions ended on 22 Nov 2026. Jury evaluation is underway — prize distribution will be announced soon!",
+    });
+  } catch (err) {
+    if (req.file) fs.unlink(req.file.path, () => {});
+    return res.status(403).json({
+      success: false,
+      message: "Contest registration is officially closed. Prize distribution will be announced soon!",
+    });
+  }
+});
+
+/* LEGACY PUBLIC REGISTRATION (REPLACED BY CLOSED NOTICE ABOVE)
+router.post("/register_legacy", upload.single("paymentScreenshot"), async (req, res) => {
   try {
     const {
       name,
@@ -260,6 +278,7 @@ router.post("/register", upload.single("paymentScreenshot"), async (req, res) =>
     });
   }
 });
+*/
 
 // ========================================================
 // 2. GET /api/diwali/registrations
@@ -267,7 +286,7 @@ router.post("/register", upload.single("paymentScreenshot"), async (req, res) =>
 // ========================================================
 router.get("/registrations", async (req, res) => {
   try {
-    const { status, category, search, date, startDate, endDate, process, submissionStatus } = req.query;
+    const { status, category, search, date, startDate, endDate, process, submissionStatus, notParticipated } = req.query;
 
     let query = "SELECT * FROM diwali_registrations";
     const conditions = [];
@@ -285,9 +304,13 @@ router.get("/registrations", async (req, res) => {
 
     const effectiveProcess = process || submissionStatus;
     if (effectiveProcess === "COMPLETED") {
-      conditions.push(`submission_url IS NOT NULL AND TRIM(submission_url) != ''`);
+      conditions.push(`submission_url IS NOT NULL AND TRIM(submission_url) != '' AND (not_participated IS NOT TRUE)`);
     } else if (effectiveProcess === "PENDING_VIDEO" || effectiveProcess === "PENDING") {
-      conditions.push(`(submission_url IS NULL OR TRIM(submission_url) = '')`);
+      conditions.push(`(submission_url IS NULL OR TRIM(submission_url) = '') AND (not_participated IS NOT TRUE)`);
+    } else if (effectiveProcess === "NOT_PARTICIPATED" || notParticipated === "true") {
+      conditions.push(`not_participated IS TRUE`);
+    } else if (effectiveProcess === "PARTICIPATING" || notParticipated === "false") {
+      conditions.push(`(not_participated IS NOT TRUE)`);
     }
 
     if (search && search.trim()) {
@@ -350,7 +373,8 @@ router.get("/stats", async (req, res) => {
     const totalRes = await pool.query("SELECT COUNT(*) FROM diwali_registrations");
     const verifiedRes = await pool.query("SELECT COUNT(*) FROM diwali_registrations WHERE status = 'VERIFIED'");
     const pendingRes = await pool.query("SELECT COUNT(*) FROM diwali_registrations WHERE status = 'PENDING'");
-    const completedRes = await pool.query("SELECT COUNT(*) FROM diwali_registrations WHERE submission_url IS NOT NULL AND TRIM(submission_url) != ''");
+    const completedRes = await pool.query("SELECT COUNT(*) FROM diwali_registrations WHERE submission_url IS NOT NULL AND TRIM(submission_url) != '' AND (not_participated IS NOT TRUE)");
+    const notParticipatedRes = await pool.query("SELECT COUNT(*) FROM diwali_registrations WHERE not_participated IS TRUE");
     const reelRes = await pool.query("SELECT COUNT(*) FROM diwali_registrations WHERE category = 'Reel Category'");
     const photoRes = await pool.query("SELECT COUNT(*) FROM diwali_registrations WHERE category = 'Photo Category'");
 
@@ -392,6 +416,7 @@ router.get("/stats", async (req, res) => {
     const verified = parseInt(verifiedRes.rows[0].count, 10);
     const pending = parseInt(pendingRes.rows[0].count, 10);
     const completed = parseInt(completedRes.rows[0].count, 10);
+    const notParticipated = parseInt(notParticipatedRes.rows[0].count, 10);
 
     res.json({
       success: true,
@@ -400,6 +425,7 @@ router.get("/stats", async (req, res) => {
         verifiedRegistrations: verified,
         pendingRegistrations: pending,
         completedRegistrations: completed,
+        notParticipatedCount: notParticipated,
         reelCategoryCount: parseInt(reelRes.rows[0].count, 10),
         photoCategoryCount: parseInt(photoRes.rows[0].count, 10),
         totalFeeCollected: total * 249,
@@ -685,6 +711,10 @@ router.put("/registration/:id", upload.single("paymentScreenshot"), async (req, 
       (submissionUrl !== undefined || submission_url !== undefined)
         ? ((submissionUrl || submission_url || "").trim() || null)
         : current.submission_url;
+    const newNotParticipated =
+      (req.body.notParticipated !== undefined || req.body.not_participated !== undefined)
+        ? Boolean(req.body.notParticipated !== undefined ? req.body.notParticipated : req.body.not_participated)
+        : current.not_participated;
 
     // Validate phone uniqueness if changed
     if (newPhone && newPhone !== current.phone) {
@@ -755,8 +785,9 @@ router.put("/registration/:id", upload.single("paymentScreenshot"), async (req, 
           status = $13,
           payment_screenshot = $14,
           submission_url = $15,
+          not_participated = $16,
           updated_at = CURRENT_TIMESTAMP
-      WHERE id = $16
+      WHERE id = $17
       RETURNING *;
     `;
 
@@ -776,6 +807,7 @@ router.put("/registration/:id", upload.single("paymentScreenshot"), async (req, 
       newStatus,
       newPaymentScreenshot,
       newSubmissionUrl,
+      newNotParticipated,
       regId,
     ]);
 
@@ -827,6 +859,59 @@ router.put("/registration/:id", upload.single("paymentScreenshot"), async (req, 
     return res.status(500).json({
       success: false,
       message: "Failed to update registration",
+      error: error.message,
+    });
+  }
+});
+
+// ========================================================
+// 7B. PUT /api/diwali/registration/:id/not-participated
+// Toggle / Set Not Participated (Did not upload video/photo)
+// Excludes from jury scorecard and tracks separately in stats
+// ========================================================
+router.put("/registration/:id/not-participated", async (req, res) => {
+  try {
+    const regId = req.params.id;
+    const { notParticipated } = req.body;
+
+    const checkRes = await pool.query(
+      "SELECT id, name, token, registration_id, not_participated FROM diwali_registrations WHERE id = $1",
+      [regId]
+    );
+
+    if (checkRes.rows.length === 0) {
+      return res.status(404).json({
+        success: false,
+        message: "Registration not found",
+      });
+    }
+
+    const currentVal = !!checkRes.rows[0].not_participated;
+    const targetVal = typeof notParticipated === "boolean" ? notParticipated : !currentVal;
+
+    const updateRes = await pool.query(
+      `UPDATE diwali_registrations 
+       SET not_participated = $1, updated_at = CURRENT_TIMESTAMP 
+       WHERE id = $2 
+       RETURNING *;`,
+      [targetVal, regId]
+    );
+
+    const updated = updateRes.rows[0];
+
+    return res.json({
+      success: true,
+      message: updated.not_participated
+        ? `Marked ${updated.name} (${updated.token || updated.registration_id}) as Did Not Upload / Not Participated. Excluded from Scorecard.`
+        : `Restored ${updated.name} (${updated.token || updated.registration_id}) to active contestants list.`,
+      notParticipated: updated.not_participated,
+      data: updated,
+    });
+  } catch (error) {
+    console.error("Toggle not participated error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to update participation status",
       error: error.message,
     });
   }
@@ -1015,7 +1100,7 @@ router.get("/scores", async (req, res) => {
           ORDER BY COALESCE(total_score, 0) DESC, COALESCE(scored_at, created_at) ASC
         ) as overall_rank
       FROM diwali_registrations
-      WHERE 1=1
+      WHERE (not_participated IS NOT TRUE)
     `;
 
     const values = [];
@@ -1062,7 +1147,8 @@ router.get("/scores", async (req, res) => {
         ROUND(AVG(CASE WHEN total_score > 0 THEN total_score END), 2) as avg_score,
         COALESCE(MAX(CASE WHEN category ILIKE '%Photo%' THEN total_score END), 0) as top_photo_score,
         COALESCE(MAX(CASE WHEN category ILIKE '%Reel%' THEN total_score END), 0) as top_reel_score
-      FROM diwali_registrations;
+      FROM diwali_registrations
+      WHERE (not_participated IS NOT TRUE);
     `;
     const statsResult = await pool.query(statsQuery);
 

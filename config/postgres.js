@@ -55,6 +55,7 @@ async function initPostgres() {
       );
 
       ALTER TABLE diwali_registrations ADD COLUMN IF NOT EXISTS submission_url VARCHAR(500);
+      ALTER TABLE diwali_registrations ADD COLUMN IF NOT EXISTS not_participated BOOLEAN DEFAULT FALSE;
       ALTER TABLE diwali_registrations ADD COLUMN IF NOT EXISTS score_creativity NUMERIC(5,2) DEFAULT 0;
       ALTER TABLE diwali_registrations ADD COLUMN IF NOT EXISTS score_innovation NUMERIC(5,2) DEFAULT 0;
       ALTER TABLE diwali_registrations ADD COLUMN IF NOT EXISTS score_presentation NUMERIC(5,2) DEFAULT 0;
