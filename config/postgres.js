@@ -5,11 +5,18 @@ const bcrypt = require('bcryptjs');
 require('dotenv').config();
 
 // Ensure data folder exists for local sqlite fallback
-const dataDir = path.join(__dirname, '..', 'data');
-if (!fs.existsSync(dataDir)) {
-  try {
+let dataDir = path.join(__dirname, '..', 'data');
+try {
+  if (!fs.existsSync(dataDir)) {
     fs.mkdirSync(dataDir, { recursive: true });
-  } catch (e) {}
+  }
+} catch (e) {
+  dataDir = path.join('/tmp', 'chitricreations_data');
+  try {
+    if (!fs.existsSync(dataDir)) {
+      fs.mkdirSync(dataDir, { recursive: true });
+    }
+  } catch (err) {}
 }
 
 const sqlitePath = path.join(dataDir, 'diwali_contest.db');

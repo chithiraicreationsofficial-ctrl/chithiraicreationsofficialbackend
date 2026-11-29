@@ -138,6 +138,13 @@ dist
 uploads/payments/*
 !uploads/payments/.gitkeep
 
+# Local SQLite databases
+data/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
 # Vite logs files
 vite.config.js.timestamp-*
 vite.config.ts.timestamp-*

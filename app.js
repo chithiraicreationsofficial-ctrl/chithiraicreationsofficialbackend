@@ -7,6 +7,7 @@ require('dotenv').config();
 
 const connectDB = require('./config/database');
 const { initPostgres } = require('./config/postgres');
+const { initEventManagementDb } = require('./config/eventManagementDb');
 
 // Route imports
 const authRoutes = require('./routes/auth');
@@ -16,12 +17,14 @@ const sponsorRoutes = require('./routes/sponsorship');
 const diwaliRoutes = require('./routes/diwali');
 const paymentRoutes = require('./routes/payments');
 const inquiryRoutes = require('./routes/inquiry');
+const eventManagementRoutes = require('./routes/eventManagement');
 
 const app = express();
 
 // Initialize Database Connections
 connectDB();
 initPostgres();
+initEventManagementDb().catch(e => console.error('Event Management DB init error:', e.message));
 
 // Security Headers
 app.use(helmet({
@@ -51,8 +54,18 @@ app.use(cors({
   },
   credentials: true,
   methods: ["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"],
-  allowedHeaders: ["Content-Type", "Authorization", "X-Requested-With"]
+  allowedHeaders: ["Content-Type", "Authorization", "X-Requested-With", "X-Role", "x-role", "*"]
 }));
+
+// Global API Request Logger for observability
+app.use('/api', (req, res, next) => {
+  const start = Date.now();
+  res.on('finish', () => {
+    const duration = Date.now() - start;
+    console.log(`[API] ${req.method} ${req.originalUrl} - ${res.statusCode} (${duration}ms)`);
+  });
+  next();
+});
 
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
@@ -146,6 +159,7 @@ app.use('/api/payments', paymentRoutes);
 app.use('/api/sponsorships', sponsorRoutes);
 app.use('/api/diwali', diwaliRoutes);
 app.use('/api/inquiries', inquiryRoutes);
+app.use('/api/event-mgmt', eventManagementRoutes);
 
 // Global Error Handler
 app.use((error, req, res, next) => {
