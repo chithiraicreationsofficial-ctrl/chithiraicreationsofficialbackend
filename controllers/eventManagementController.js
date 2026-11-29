@@ -780,6 +780,7 @@ exports.deleteAllEvents = async (req, res) => {
     await query("DELETE FROM event_expense_approvals");
     await query("DELETE FROM event_reimbursements");
     await query("DELETE FROM event_expenses");
+    await query("DELETE FROM event_emergency_funds");
     await query("DELETE FROM event_financial_transactions");
     await query("DELETE FROM event_master");
 
@@ -819,6 +820,7 @@ exports.deleteEvent = async (req, res) => {
     await query("DELETE FROM event_expense_approvals WHERE expense_id IN (SELECT id FROM event_expenses WHERE event_id = $1)", [id]);
     await query("DELETE FROM event_reimbursements WHERE event_id = $1", [id]);
     await query("DELETE FROM event_expenses WHERE event_id = $1", [id]);
+    await query("DELETE FROM event_emergency_funds WHERE event_id = $1", [id]);
     await query("DELETE FROM event_financial_transactions WHERE event_id = $1", [id]);
     await query("DELETE FROM event_master WHERE id = $1", [id]);
 
