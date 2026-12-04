@@ -18,6 +18,7 @@ const diwaliRoutes = require('./routes/diwali');
 const paymentRoutes = require('./routes/payments');
 const inquiryRoutes = require('./routes/inquiry');
 const eventManagementRoutes = require('./routes/eventManagement');
+const welcome2027Routes = require('./routes/welcome2027');
 
 const app = express();
 
@@ -160,6 +161,7 @@ app.use('/api/sponsorships', sponsorRoutes);
 app.use('/api/diwali', diwaliRoutes);
 app.use('/api/inquiries', inquiryRoutes);
 app.use('/api/event-mgmt', eventManagementRoutes);
+app.use('/api/welcome2027', welcome2027Routes);
 
 // Global Error Handler
 app.use((error, req, res, next) => {

@@ -1,3 +1,5 @@
+const fs = require("fs");
+const path = require("path");
 const nodemailer = require("nodemailer");
 require("dotenv").config();
 
@@ -1366,6 +1368,192 @@ const sendDiwaliVerificationToken = async (participant, token) => {
     }
 };
 
+// ---------------------------------------
+// SEND WELCOME 2027 MANUAL BOOKING + QR CODE EMAIL
+// ---------------------------------------
+const sendWelcome2027BookingEmail = async (booking, qrDataUrl) => {
+  try {
+    if (!booking?.email) {
+      return { success: false, error: "No recipient email provided" };
+    }
+
+    const fromName = process.env.FROM_AME || process.env.FROM_NAME || "Chithirai Creations";
+    const fromEmail = process.env.FROM_EMAIL || "sales@blocksentinels.com";
+    const base64Body = qrDataUrl && qrDataUrl.includes("base64,") ? qrDataUrl.split("base64,")[1] : null;
+    const attachments = [];
+
+    if (base64Body) {
+      attachments.push({
+        filename: `${booking.booking_id}-qr.png`,
+        content: base64Body,
+        encoding: "base64",
+        cid: "welcome2027qr",
+        contentType: "image/png",
+      });
+    }
+
+    const bullImgPath = path.join(__dirname, "../assets/bull_3_pointing.png");
+    let hasBull = false;
+    if (fs.existsSync(bullImgPath)) {
+      attachments.push({
+        filename: "ready-ah-maame-bull.png",
+        path: bullImgPath,
+        cid: "welcome2027bull",
+        contentType: "image/png",
+      });
+      hasBull = true;
+    }
+
+    const adultCount = Number(booking.adult_count || 0);
+    const kidsCount = Number(booking.kids_count || 0);
+    const totalTickets = Number(booking.total_headcount || adultCount + kidsCount);
+
+    const mailOptions = {
+      from: {
+        name: fromName,
+        address: fromEmail,
+      },
+      to: booking.email,
+      subject: `🎟️ VIP Pass Confirmed [${booking.booking_id}] • Ready Ah Maame – Welcome 2027`,
+      html: `
+        <!DOCTYPE html>
+        <html lang="en">
+        <head>
+          <meta charset="UTF-8" />
+          <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+          <title>Ready Ah Maame – Welcome 2027 VIP Pass</title>
+        </head>
+        <body style="margin:0;padding:24px 10px;background-color:#f4ede2;font-family:'Segoe UI',Arial,sans-serif;color:#1e0a0e;">
+          <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:600px;margin:0 auto;background-color:#fffaf2;border:2px solid #b91c48;border-radius:20px;overflow:hidden;box-shadow:0 12px 32px rgba(41,6,10,0.16);">
+            <!-- TOP MAROON & GOLD HERO WITH BULL MASCOT -->
+            <tr>
+              <td style="background:linear-gradient(135deg,#2b060b 0%,#7a112c 100%);padding:22px 24px 16px;border-bottom:4px solid #f7d05b;">
+                <table role="presentation" width="100%" cellspacing="0" cellpadding="0">
+                  <tr>
+                    <td style="vertical-align:middle;text-align:left;padding-right:12px;">
+                      <div style="display:inline-block;background-color:#f7d05b;color:#2b060b;font-size:10px;font-weight:900;letter-spacing:1.6px;padding:4px 10px;border-radius:999px;text-transform:uppercase;margin-bottom:8px;">
+                        OFFICIAL VIP ENTRY PASS
+                      </div>
+                      <h1 style="margin:0 0 6px;font-size:24px;line-height:1.15;font-weight:900;color:#ffffff;">
+                        READY ah maame
+                      </h1>
+                      <div style="font-size:16px;font-weight:800;color:#fde68a;margin-bottom:6px;">
+                        Welcome 2027 • New Year Vibe Party
+                      </div>
+                      <div style="font-size:12px;color:#ffe4e6;line-height:1.5;">
+                        100% Non-Alcoholic Celebration<br/>
+                        📅 <strong>31 Dec 2026</strong> &bull; 📍 <strong>Party Hall, Madurai</strong>
+                      </div>
+                    </td>
+                    ${
+                      hasBull
+                        ? `<td width="118" style="vertical-align:bottom;text-align:right;">
+                            <img src="cid:welcome2027bull" alt="Ready Ah Maame Bull" style="height:155px;width:auto;display:block;margin-left:auto;" />
+                          </td>`
+                        : ""
+                    }
+                  </tr>
+                </table>
+              </td>
+            </tr>
+
+            <!-- GREETING & QR BOARDING PASS STUB -->
+            <tr>
+              <td style="padding:24px 24px 16px;background-color:#fffaf2;">
+                <p style="margin:0 0 8px;font-size:16px;font-weight:800;color:#2b060b;">
+                  Hey ${booking.name}! 🎉
+                </p>
+                <p style="margin:0 0 18px;font-size:13.5px;line-height:1.55;color:#4a252c;">
+                  Your passes for <strong>Ready Ah Maame – Welcome 2027</strong> are confirmed. Present this QR code at the venue gate for express check-in.
+                </p>
+
+                <!-- QR STUB CARD -->
+                <div style="background-color:#ffffff;border:2px dashed #b91c48;border-radius:16px;padding:20px 16px;text-align:center;margin-bottom:20px;">
+                  <div style="font-size:11px;font-weight:800;letter-spacing:1.8px;color:#881337;text-transform:uppercase;margin-bottom:6px;">
+                    BOOKING ID
+                  </div>
+                  <div style="display:inline-block;background-color:#2b060b;color:#fde68a;padding:7px 16px;border-radius:8px;font-family:'Courier New',monospace;font-size:18px;font-weight:900;letter-spacing:0.8px;margin-bottom:14px;">
+                    ${booking.booking_id}
+                  </div>
+                  ${
+                    base64Body
+                      ? `<div><img src="cid:welcome2027qr" alt="Entry QR Code" style="width:180px;height:180px;border:3px solid #2b060b;border-radius:12px;display:block;margin:0 auto 10px;background:#ffffff;" /></div>`
+                      : ""
+                  }
+                  <div style="font-size:12px;font-weight:700;color:#7a112c;">
+                    Scan at Entry Gate • Keep this pass handy
+                  </div>
+                </div>
+
+                <!-- CLEAN MINIMAL TICKET SUMMARY -->
+                <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#ffffff;border:1.5px solid #e7d8c5;border-radius:12px;overflow:hidden;">
+                  <tr>
+                    <td style="padding:11px 16px;border-bottom:1px solid #f1e6d8;font-size:13px;font-weight:700;color:#7a112c;">Guest Name</td>
+                    <td style="padding:11px 16px;border-bottom:1px solid #f1e6d8;font-size:14px;font-weight:800;color:#1e0a0e;text-align:right;">${booking.name}</td>
+                  </tr>
+                  <tr>
+                    <td style="padding:11px 16px;border-bottom:1px solid #f1e6d8;font-size:13px;font-weight:700;color:#7a112c;">Contact</td>
+                    <td style="padding:11px 16px;border-bottom:1px solid #f1e6d8;font-size:13px;font-weight:600;color:#1e0a0e;text-align:right;">
+                      <span style="color:#1e0a0e !important;text-decoration:none !important;">${booking.phone}</span> &bull;
+                      <span style="color:#1e0a0e !important;text-decoration:none !important;">${booking.email}</span>
+                    </td>
+                  </tr>
+                  <tr>
+                    <td style="padding:11px 16px;border-bottom:1px solid #f1e6d8;font-size:13px;font-weight:700;color:#7a112c;">Ticket Count</td>
+                    <td style="padding:11px 16px;border-bottom:1px solid #f1e6d8;font-size:14px;font-weight:800;color:#1e0a0e;text-align:right;">
+                      Adult - ${adultCount}, Kids - ${kidsCount}
+                    </td>
+                  </tr>
+                  <tr>
+                    <td style="padding:12px 16px;font-size:13.5px;font-weight:800;color:#2b060b;background-color:#fef3c7;">Total Tickets</td>
+                    <td style="padding:12px 16px;font-size:16px;font-weight:900;color:#881337;text-align:right;background-color:#fef3c7;">
+                      Ticket - ${totalTickets}
+                    </td>
+                  </tr>
+                </table>
+
+                <!-- STRICT ENTRY RULES & NO REFUND NOTICE -->
+                <div style="margin-top:18px;background-color:#fff1f2;border:2px solid #e11d48;border-radius:12px;padding:14px 16px;text-align:left;">
+                  <div style="font-size:12px;font-weight:900;color:#9f1239;letter-spacing:0.6px;text-transform:uppercase;margin-bottom:8px;">
+                    ⚠️ IMPORTANT ENTRY RULES &amp; POLICY (PLEASE READ)
+                  </div>
+                  <ul style="margin:0;padding-left:18px;font-size:12.5px;line-height:1.65;color:#4c0519;">
+                    <li style="margin-bottom:4px;">
+                      <strong>Alcohol Strictly Not Allowed:</strong> This is a <strong>100% Non-Alcoholic Celebration</strong>. Any guest found intoxicated / after drinking alcohol or carrying alcohol will be <strong>strictly denied entry</strong> at the gate.
+                    </li>
+                    <li style="margin-bottom:4px;">
+                      <strong>Strictly No Refund Policy:</strong> Tickets once issued are <strong>non-refundable and non-cancellable</strong> under any circumstances (including denied entry due to alcohol rules or no-show).
+                    </li>
+                    <li>
+                      <strong>Group Split Entry Allowed:</strong> Group bookings can check in in waves using this same QR pass until all booked tickets are scanned.
+                    </li>
+                  </ul>
+                </div>
+              </td>
+            </tr>
+
+            <!-- FOOTER -->
+            <tr>
+              <td style="background-color:#2b060b;padding:14px 20px;text-align:center;font-size:11.5px;color:#fde68a;border-top:2px solid #f7d05b;">
+                Chithirai Creations • Madurai &nbsp;|&nbsp; WhatsApp: <span style="color:#ffffff !important;text-decoration:none;">+91 70102 40042</span> &nbsp;|&nbsp; <span style="color:#ffffff !important;text-decoration:none;">chithiraicreationsofficial@gmail.com</span>
+              </td>
+            </tr>
+          </table>
+        </body>
+        </html>
+      `,
+      attachments,
+    };
+
+    const info = await transporter.sendMail(mailOptions);
+    console.log(`✅ Welcome 2027 QR email sent to ${booking.email} [${booking.booking_id}]: ${info.messageId}`);
+    return { success: true, messageId: info.messageId };
+  } catch (err) {
+    console.error(`❌ Welcome 2027 QR email error for ${booking?.email}:`, err.message);
+    return { success: false, error: err.message };
+  }
+};
+
 module.exports = {
   sendOTP,
   sendTicket,
@@ -1373,6 +1561,7 @@ module.exports = {
   sendThankYouEmail,
   sendAdminCreatedTicketEmail,
   sendDiwaliVerificationToken,
+  sendWelcome2027BookingEmail,
   transporter,
 };
 

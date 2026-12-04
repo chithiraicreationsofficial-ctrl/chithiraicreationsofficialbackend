@@ -1,0 +1,864 @@
+const express = require('express');
+const router = express.Router();
+const crypto = require('crypto');
+const jwt = require('jsonwebtoken');
+const QRCode = require('qrcode');
+const { pool } = require('../config/postgres');
+const { sendWelcome2027BookingEmail } = require('../services/emailService');
+
+const ADMIN_JWT_SECRET = process.env.ADMIN_JWT_SECRET || 'your_admin_jwt_secret_key_here';
+const EVENT_JWT_SECRET = process.env.JWT_SECRET || 'event_mgmt_super_secret_jwt_key_2026';
+const QR_AES_KEY = crypto
+  .createHash('sha256')
+  .update(process.env.QR_SECRET || ADMIN_JWT_SECRET)
+  .digest();
+
+const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+
+/**
+ * Encrypts booking_id (e.g. readyahmamae202701001) into URL-safe AES-256-GCM token (?a=...)
+ */
+function encryptBookingToken(bookingId) {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', QR_AES_KEY, iv);
+  const encrypted = Buffer.concat([cipher.update(String(bookingId), 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return Buffer.concat([iv, tag, encrypted]).toString('base64url');
+}
+
+/**
+ * Decrypts URL-safe ?a=... token back into booking_id cleanly
+ */
+function decryptBookingToken(token) {
+  try {
+    if (!token || typeof token !== 'string') return null;
+    const raw = Buffer.from(token.trim(), 'base64url');
+    if (raw.length <= 28) return null;
+    const iv = raw.subarray(0, 12);
+    const tag = raw.subarray(12, 28);
+    const data = raw.subarray(28);
+    const decipher = crypto.createDecipheriv('aes-256-gcm', QR_AES_KEY, iv);
+    decipher.setAuthTag(tag);
+    const plain = Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
+    return plain || null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function parseEntryLogs(raw) {
+  try {
+    const arr = typeof raw === 'string' ? JSON.parse(raw) : Array.isArray(raw) ? raw : [];
+    return Array.isArray(arr) ? arr : [];
+  } catch (_) {
+    return [];
+  }
+}
+
+function formatBookingRecord(row) {
+  if (!row) return null;
+  const adultCount = Number(row.adult_count || 0);
+  const kidsCount = Number(row.kids_count || 0);
+  const totalHeadcount = Number(row.total_headcount || adultCount + kidsCount);
+  const adultsEntered = Number(row.adults_entered || 0);
+  const kidsEntered = Number(row.kids_entered || 0);
+  const totalEntered = adultsEntered + kidsEntered;
+  const adultsRemaining = Math.max(0, adultCount - adultsEntered);
+  const kidsRemaining = Math.max(0, kidsCount - kidsEntered);
+  const totalRemaining = Math.max(0, totalHeadcount - totalEntered);
+  const entryLogsParsed = parseEntryLogs(row.entry_logs);
+
+  return {
+    ...row,
+    adult_count: adultCount,
+    kids_count: kidsCount,
+    total_headcount: totalHeadcount,
+    adults_entered: adultsEntered,
+    kids_entered: kidsEntered,
+    total_entered: totalEntered,
+    adults_remaining: adultsRemaining,
+    kids_remaining: kidsRemaining,
+    total_remaining: totalRemaining,
+    entry_logs_parsed: entryLogsParsed,
+  };
+}
+
+/**
+ * Accepts valid admin JWT from either /admin login or /eventadmin Super Admin login
+ */
+function verifyAnyAdmin(req, res, next) {
+  const authHeader = req.headers.authorization || '';
+  if (!authHeader.startsWith('Bearer ')) {
+    return res.status(401).json({ success: false, message: 'Admin authentication required' });
+  }
+  const token = authHeader.slice(7).trim();
+
+  for (const secret of [ADMIN_JWT_SECRET, EVENT_JWT_SECRET]) {
+    try {
+      const decoded = jwt.verify(token, secret);
+      const role = String(decoded.role || '').toUpperCase();
+      if (role === 'PARTNER') {
+        return res.status(403).json({ success: false, message: 'Admin privileges required' });
+      }
+      req.adminUser = decoded;
+      return next();
+    } catch (_) {
+      // Try next secret
+    }
+  }
+
+  return res.status(401).json({ success: false, message: 'Invalid or expired admin session' });
+}
+
+function calculateTierPricing(adultCount, kidsCount, customUnitPrice) {
+  const adults = Math.max(0, parseInt(adultCount, 10) || 0);
+  const kids = Math.max(0, parseInt(kidsCount, 10) || 0);
+
+  let defaultRate = 0;
+  let tierLabel = 'Kids Only (Free)';
+
+  if (adults >= 20) {
+    defaultRate = 1700;
+    tierLabel = 'Group 20+ (₹1,700)';
+  } else if (adults >= 10) {
+    defaultRate = 1800;
+    tierLabel = 'Group 10+ (₹1,800)';
+  } else if (adults > 0) {
+    defaultRate = 1999;
+    tierLabel = 'Individual (₹1,999)';
+  }
+
+  const parsedCustom =
+    customUnitPrice !== undefined && customUnitPrice !== null && customUnitPrice !== ''
+      ? Number(customUnitPrice)
+      : null;
+
+  const useCustom =
+    adults > 0 && parsedCustom !== null && !Number.isNaN(parsedCustom) && parsedCustom >= 0 && parsedCustom !== defaultRate;
+  const unitPrice = useCustom ? round2(parsedCustom) : defaultRate;
+  const finalTierLabel = useCustom ? `Custom Rate (₹${unitPrice})` : tierLabel;
+
+  return {
+    adults,
+    kids,
+    totalHeadcount: adults + kids,
+    unitPrice,
+    pricingTier: finalTierLabel,
+    baseAmount: round2(adults * unitPrice),
+  };
+}
+
+function calculateBilling({
+  adultCount,
+  kidsCount,
+  customUnitPrice,
+  discountMode = 'percent',
+  discountPercent = 0,
+  discountAmount = 0,
+  gstPercent = 0,
+}) {
+  const tier = calculateTierPricing(adultCount, kidsCount, customUnitPrice);
+  const base = tier.baseAmount;
+
+  let discPct = Math.max(0, Number(discountPercent) || 0);
+  let discAmt = Math.max(0, Number(discountAmount) || 0);
+
+  if (base <= 0) {
+    discPct = 0;
+    discAmt = 0;
+  } else if (discountMode === 'amount' || (discAmt > 0 && discPct === 0)) {
+    discAmt = Math.min(base, round2(discAmt));
+    discPct = round2((discAmt / base) * 100);
+  } else {
+    discPct = Math.min(100, round2(discPct));
+    discAmt = round2((base * discPct) / 100);
+  }
+
+  const taxableAmount = round2(Math.max(0, base - discAmt));
+  const gstPct = Math.max(0, Math.min(100, round2(Number(gstPercent) || 0)));
+  const gstAmount = round2((taxableAmount * gstPct) / 100);
+  const totalAmount = round2(taxableAmount + gstAmount);
+
+  return {
+    ...tier,
+    discountPercent: discPct,
+    discountAmount: discAmt,
+    taxableAmount,
+    gstPercent: gstPct,
+    gstAmount,
+    totalAmount,
+  };
+}
+
+function resolveGuestType(explicitType, adults, kids) {
+  if (explicitType && ['Adult', 'Kids', 'Adult & Kids'].includes(explicitType)) {
+    return explicitType;
+  }
+  if (adults > 0 && kids > 0) return 'Adult & Kids';
+  if (kids > 0 && adults === 0) return 'Kids';
+  return 'Adult';
+}
+
+async function generateNextBookingId() {
+  const res = await pool.query('SELECT id, booking_id FROM welcome2027_registrations ORDER BY id DESC LIMIT 10');
+  let maxSeq = 0;
+  for (const row of res.rows || []) {
+    if (Number(row.id) > maxSeq) maxSeq = Number(row.id);
+    const match = String(row.booking_id || '').match(/^readyahmamae202701(\d+)$/i);
+    if (match) {
+      const seqNum = parseInt(match[1], 10);
+      if (!Number.isNaN(seqNum) && seqNum > maxSeq) maxSeq = seqNum;
+    }
+  }
+  const nextSeq = maxSeq + 1;
+  return `readyahmamae202701${String(nextSeq).padStart(3, '0')}`;
+}
+
+async function generateBookingQR(bookingId, existingToken = '') {
+  const baseUrl = process.env.FRONTEND_URL || 'https://www.chithiraicreations.in';
+  const encryptedToken = existingToken || encryptBookingToken(bookingId);
+  const qrPayload = `${baseUrl.replace(/\/$/, '')}/readyamamaey?a=${encodeURIComponent(encryptedToken)}`;
+  const qrCode = await QRCode.toDataURL(qrPayload, {
+    width: 320,
+    margin: 2,
+    color: { dark: '#29060a', light: '#ffffff' },
+  });
+  return { encryptedToken, qrPayload, qrCode };
+}
+
+async function ensureEncryptedQR(row) {
+  if (!row) return row;
+  if (row.encrypted_token && String(row.qr_payload || '').includes('?a=')) {
+    return row;
+  }
+  const { encryptedToken, qrPayload, qrCode } = await generateBookingQR(row.booking_id, row.encrypted_token || '');
+  await pool.query(
+    'UPDATE welcome2027_registrations SET encrypted_token = $1, qr_payload = $2, qr_code = $3 WHERE booking_id = $4',
+    [encryptedToken, qrPayload, qrCode, row.booking_id]
+  );
+  return { ...row, encrypted_token: encryptedToken, qr_payload: qrPayload, qr_code: qrCode };
+}
+
+// --------------------------------------------------
+// GET /api/welcome2027/pricing-config
+// --------------------------------------------------
+router.get('/pricing-config', verifyAnyAdmin, (req, res) => {
+  res.json({
+    success: true,
+    data: {
+      eventName: 'Ready Ah Maame – Welcome 2027',
+      eventDate: '2026-12-31',
+      venue: 'Party Hall, Madurai',
+      kidsFreeAgeRange: 'Age 4 - 10',
+      adultMinAge: 11,
+      tiers: {
+        individual: { min: 1, max: 9, price: 1999, label: 'Age 11+ (1-9 Tickets)' },
+        group10: { min: 10, max: 19, price: 1800, label: 'Group of 10+ Tickets' },
+        group20: { min: 20, max: null, price: 1700, label: 'Group of 20+ Tickets' },
+      },
+      bookingIdPrefix: 'readyahmamae202701',
+    },
+  });
+});
+
+// --------------------------------------------------
+// GET /api/welcome2027/registrations
+// --------------------------------------------------
+router.get('/registrations', verifyAnyAdmin, async (req, res) => {
+  try {
+    const {
+      search = '',
+      guestType = 'all',
+      pricingTier = 'all',
+      paymentMethod = 'all',
+      paymentStatus = 'all',
+      entryStatus = 'all',
+      emailStatus = 'all',
+      dateFrom = '',
+      dateTo = '',
+    } = req.query;
+
+    const conditions = [];
+    const params = [];
+
+    if (search.trim()) {
+      const term = `%${search.trim()}%`;
+      params.push(term);
+      const idx = params.length;
+      conditions.push(`(LOWER(booking_id) LIKE LOWER($${idx}) OR LOWER(name) LIKE LOWER($${idx}) OR LOWER(email) LIKE LOWER($${idx}) OR LOWER(phone) LIKE LOWER($${idx}))`);
+    }
+
+    if (guestType && guestType !== 'all') {
+      if (guestType === 'has_kids') {
+        conditions.push('kids_count > 0');
+      } else {
+        params.push(guestType);
+        conditions.push(`guest_type = $${params.length}`);
+      }
+    }
+
+    if (pricingTier && pricingTier !== 'all') {
+      if (pricingTier === 'standard') {
+        conditions.push(`pricing_tier LIKE 'Individual%'`);
+      } else if (pricingTier === 'group10') {
+        conditions.push(`pricing_tier LIKE 'Group 10+%'`);
+      } else if (pricingTier === 'group20') {
+        conditions.push(`pricing_tier LIKE 'Group 20+%'`);
+      } else if (pricingTier === 'kids_free') {
+        conditions.push(`pricing_tier LIKE 'Kids Only%'`);
+      } else if (pricingTier === 'custom') {
+        conditions.push(`pricing_tier LIKE 'Custom%'`);
+      }
+    }
+
+    if (paymentMethod && paymentMethod !== 'all') {
+      params.push(paymentMethod);
+      conditions.push(`LOWER(payment_method) = LOWER($${params.length})`);
+    }
+
+    if (paymentStatus && paymentStatus !== 'all') {
+      params.push(paymentStatus);
+      conditions.push(`UPPER(payment_status) = UPPER($${params.length})`);
+    }
+
+    if (entryStatus && entryStatus !== 'all') {
+      params.push(entryStatus);
+      conditions.push(`UPPER(entry_status) = UPPER($${params.length})`);
+    }
+
+    if (emailStatus === 'sent') {
+      conditions.push('(email_sent = true OR email_sent = 1)');
+    } else if (emailStatus === 'pending') {
+      conditions.push('(email_sent = false OR email_sent = 0 OR email_sent IS NULL)');
+    }
+
+    if (dateFrom) {
+      params.push(dateFrom);
+      conditions.push(`created_at >= $${params.length}`);
+    }
+
+    if (dateTo) {
+      params.push(`${dateTo} 23:59:59`);
+      conditions.push(`created_at <= $${params.length}`);
+    }
+
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const recordsRes = await pool.query(
+      `SELECT * FROM welcome2027_registrations ${whereClause} ORDER BY id DESC`,
+      params
+    );
+
+    const allRes = await pool.query('SELECT * FROM welcome2027_registrations ORDER BY id DESC');
+
+    // Backfill encrypted QR transparently for pre-existing records cleanly
+    const filteredRows = [];
+    for (const r of recordsRes.rows || []) {
+      const upgraded = await ensureEncryptedQR(r);
+      filteredRows.push(formatBookingRecord(upgraded));
+    }
+
+    const allFormatted = (allRes.rows || []).map(formatBookingRecord);
+
+    const summarize = (list) => {
+      const recentEntryWaves = [];
+      list.forEach((b) => {
+        (b.entry_logs_parsed || []).forEach((w) => {
+          recentEntryWaves.push({
+            booking_id: b.booking_id,
+            name: b.name,
+            phone: b.phone,
+            total_headcount: b.total_headcount,
+            total_entered: b.total_entered,
+            total_remaining: b.total_remaining,
+            ...w,
+          });
+        });
+      });
+      recentEntryWaves.sort((a, b) => new Date(b.verifiedAt || 0) - new Date(a.verifiedAt || 0));
+
+      return {
+        totalBookings: list.length,
+        totalAdults: list.reduce((s, r) => s + r.adult_count, 0),
+        totalKids: list.reduce((s, r) => s + r.kids_count, 0),
+        totalHeadcount: list.reduce((s, r) => s + r.total_headcount, 0),
+        totalGuestsEntered: list.reduce((s, r) => s + r.total_entered, 0),
+        totalGuestsRemaining: list.reduce((s, r) => s + r.total_remaining, 0),
+        totalBaseAmount: round2(list.reduce((s, r) => s + Number(r.base_amount || 0), 0)),
+        totalDiscount: round2(list.reduce((s, r) => s + Number(r.discount_amount || 0), 0)),
+        totalGst: round2(list.reduce((s, r) => s + Number(r.gst_amount || 0), 0)),
+        totalRevenue: round2(list.reduce((s, r) => s + Number(r.total_amount || 0), 0)),
+        paidCount: list.filter((r) => String(r.payment_status).toUpperCase() === 'PAID').length,
+        attendedCount: list.filter((r) => String(r.entry_status).toUpperCase() === 'ATTENDED').length,
+        partialCount: list.filter((r) => String(r.entry_status).toUpperCase() === 'PARTIAL').length,
+        emailSentCount: list.filter((r) => r.email_sent === true || r.email_sent === 1).length,
+        recentEntryWaves: recentEntryWaves.slice(0, 25),
+      };
+    };
+
+    res.json({
+      success: true,
+      data: {
+        registrations: filteredRows,
+        stats: summarize(allFormatted),
+        filteredStats: summarize(filteredRows),
+      },
+    });
+  } catch (err) {
+    console.error('Fetch Welcome 2027 registrations error:', err);
+    res.status(500).json({ success: false, message: 'Failed to load registrations' });
+  }
+});
+
+// --------------------------------------------------
+// POST /api/welcome2027/registrations
+// --------------------------------------------------
+router.post('/registrations', verifyAnyAdmin, async (req, res) => {
+  try {
+    const {
+      name,
+      email = '',
+      phone,
+      guestType,
+      adultCount = 0,
+      kidsCount = 0,
+      customUnitPrice,
+      discountMode = 'percent',
+      discountPercent = 0,
+      discountAmount = 0,
+      gstPercent = 0,
+      paymentMethod = 'Cash',
+      paymentStatus = 'PAID',
+      notes = '',
+      sendEmail = true,
+    } = req.body;
+
+    if (!name || !name.trim()) {
+      return res.status(400).json({ success: false, message: 'Customer name is required' });
+    }
+
+    const cleanPhone = String(phone || '').replace(/\D/g, '');
+    if (cleanPhone.length < 10) {
+      return res.status(400).json({ success: false, message: 'Valid 10-digit phone number is required' });
+    }
+
+    const cleanEmail = String(email || '').trim().toLowerCase();
+    if (sendEmail && (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail))) {
+      return res.status(400).json({ success: false, message: 'Valid email address is required to send Booking ID & QR' });
+    }
+    if (cleanEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      return res.status(400).json({ success: false, message: 'Please enter a valid email format' });
+    }
+
+    const adults = Math.max(0, parseInt(adultCount, 10) || 0);
+    const kids = Math.max(0, parseInt(kidsCount, 10) || 0);
+    if (adults + kids <= 0) {
+      return res.status(400).json({ success: false, message: 'Select at least 1 Adult (11+) or Kid (4-10)' });
+    }
+
+    const billing = calculateBilling({
+      adultCount: adults,
+      kidsCount: kids,
+      customUnitPrice,
+      discountMode,
+      discountPercent,
+      discountAmount,
+      gstPercent,
+    });
+
+    const resolvedType = resolveGuestType(guestType, adults, kids);
+    const bookingId = await generateNextBookingId();
+    const { encryptedToken, qrPayload, qrCode } = await generateBookingQR(bookingId);
+    const createdBy = req.adminUser?.name || req.adminUser?.email || 'Admin';
+
+    await pool.query(
+      `INSERT INTO welcome2027_registrations (
+        booking_id, name, email, phone, guest_type,
+        adult_count, kids_count, total_headcount,
+        pricing_tier, unit_price, base_amount,
+        discount_percent, discount_amount, taxable_amount,
+        gst_percent, gst_amount, total_amount,
+        payment_method, payment_status, entry_status,
+        adults_entered, kids_entered, entry_logs,
+        encrypted_token, qr_payload, qr_code, notes, created_by
+      ) VALUES (
+        $1, $2, $3, $4, $5,
+        $6, $7, $8,
+        $9, $10, $11,
+        $12, $13, $14,
+        $15, $16, $17,
+        $18, $19, 'BOOKED',
+        0, 0, '[]',
+        $20, $21, $22, $23, $24
+      )`,
+      [
+        bookingId,
+        name.trim(),
+        cleanEmail,
+        cleanPhone,
+        resolvedType,
+        billing.adults,
+        billing.kids,
+        billing.totalHeadcount,
+        billing.pricingTier,
+        billing.unitPrice,
+        billing.baseAmount,
+        billing.discountPercent,
+        billing.discountAmount,
+        billing.taxableAmount,
+        billing.gstPercent,
+        billing.gstAmount,
+        billing.totalAmount,
+        paymentMethod || 'Cash',
+        String(paymentStatus || 'PAID').toUpperCase(),
+        encryptedToken,
+        qrPayload,
+        qrCode,
+        String(notes || '').trim(),
+        createdBy,
+      ]
+    );
+
+    const savedRes = await pool.query('SELECT * FROM welcome2027_registrations WHERE booking_id = $1 LIMIT 1', [bookingId]);
+    let savedRecord = formatBookingRecord(savedRes.rows[0]);
+
+    let emailResult = { success: false, skipped: true };
+    if (sendEmail && cleanEmail) {
+      emailResult = await sendWelcome2027BookingEmail(savedRecord, qrCode);
+      if (emailResult.success) {
+        await pool.query(
+          "UPDATE welcome2027_registrations SET email_sent = TRUE, email_sent_at = NOW(), email_error = '', updated_at = NOW() WHERE booking_id = $1",
+          [bookingId]
+        );
+      } else {
+        await pool.query(
+          'UPDATE welcome2027_registrations SET email_sent = FALSE, email_error = $1, updated_at = NOW() WHERE booking_id = $2',
+          [emailResult.error || 'Failed to send email', bookingId]
+        );
+      }
+      const refreshed = await pool.query('SELECT * FROM welcome2027_registrations WHERE booking_id = $1 LIMIT 1', [bookingId]);
+      savedRecord = formatBookingRecord(refreshed.rows[0]);
+    }
+
+    res.status(201).json({
+      success: true,
+      message:
+        emailResult.success
+          ? `Booking ${bookingId} created & QR pass emailed to ${cleanEmail}!`
+          : sendEmail && cleanEmail
+          ? `Booking ${bookingId} saved with encrypted QR, but email failed: ${emailResult.error}`
+          : `Booking ${bookingId} created cleanly with encrypted QR code!`,
+      data: {
+        booking: savedRecord,
+        emailResult,
+      },
+    });
+  } catch (err) {
+    console.error('Create Welcome 2027 registration error:', err);
+    res.status(500).json({ success: false, message: err.message || 'Failed to create registration' });
+  }
+});
+
+// --------------------------------------------------
+// POST /api/welcome2027/registrations/:bookingId/checkin
+// Split / Batch Gate Entry (e.g. 5 + 3 + 2 for a group of 10)
+// --------------------------------------------------
+router.post('/registrations/:bookingId/checkin', verifyAnyAdmin, async (req, res) => {
+  try {
+    const { bookingId } = req.params;
+    const { enterAdults = 0, enterKids = 0, note = '' } = req.body || {};
+
+    const found = await pool.query('SELECT * FROM welcome2027_registrations WHERE LOWER(booking_id) = LOWER($1) LIMIT 1', [bookingId]);
+    if (!found.rows.length) {
+      return res.status(404).json({ success: false, message: 'Booking ID not found' });
+    }
+
+    const booking = formatBookingRecord(found.rows[0]);
+    const addAdults = Math.max(0, parseInt(enterAdults, 10) || 0);
+    const addKids = Math.max(0, parseInt(enterKids, 10) || 0);
+
+    if (addAdults + addKids <= 0) {
+      return res.status(400).json({ success: false, message: 'Enter at least 1 Adult or Kid checking in now' });
+    }
+
+    if (addAdults > booking.adults_remaining) {
+      return res.status(400).json({
+        success: false,
+        message: `Only ${booking.adults_remaining} Adult ticket(s) remaining for ${booking.booking_id}`,
+      });
+    }
+
+    if (addKids > booking.kids_remaining) {
+      return res.status(400).json({
+        success: false,
+        message: `Only ${booking.kids_remaining} Kid ticket(s) remaining for ${booking.booking_id}`,
+      });
+    }
+
+    const newAdultsEntered = booking.adults_entered + addAdults;
+    const newKidsEntered = booking.kids_entered + addKids;
+    const prevLogs = booking.entry_logs_parsed;
+    const adminName = req.adminUser?.name || req.adminUser?.email || 'Admin';
+
+    const waveEntry = {
+      batch: prevLogs.length + 1,
+      adults: addAdults,
+      kids: addKids,
+      total: addAdults + addKids,
+      note: String(note || '').trim(),
+      verifiedBy: adminName,
+      verifiedAt: new Date().toISOString(),
+    };
+
+    const nextLogs = [...prevLogs, waveEntry];
+    const nextStatus =
+      newAdultsEntered >= booking.adult_count && newKidsEntered >= booking.kids_count
+        ? 'ATTENDED'
+        : 'PARTIAL';
+
+    await pool.query(
+      `UPDATE welcome2027_registrations
+       SET adults_entered = $1, kids_entered = $2, entry_logs = $3,
+           entry_status = $4, verified_by = $5, verified_at = NOW(), updated_at = NOW()
+       WHERE booking_id = $6`,
+      [newAdultsEntered, newKidsEntered, JSON.stringify(nextLogs), nextStatus, adminName, booking.booking_id]
+    );
+
+    const updatedRes = await pool.query('SELECT * FROM welcome2027_registrations WHERE booking_id = $1 LIMIT 1', [booking.booking_id]);
+    const updatedBooking = formatBookingRecord(updatedRes.rows[0]);
+
+    res.json({
+      success: true,
+      message:
+        nextStatus === 'ATTENDED'
+          ? `All ${updatedBooking.total_headcount} guest(s) checked in for ${booking.booking_id}!`
+          : `Batch #${waveEntry.batch} checked in (${addAdults} Adults, ${addKids} Kids). ${updatedBooking.total_remaining} remaining.`,
+      data: { booking: updatedBooking, wave: waveEntry },
+    });
+  } catch (err) {
+    console.error('Batch check-in error:', err);
+    res.status(500).json({ success: false, message: 'Failed to record batch check-in' });
+  }
+});
+
+// --------------------------------------------------
+// POST /api/welcome2027/registrations/:bookingId/send-qr
+// --------------------------------------------------
+router.post('/registrations/:bookingId/send-qr', verifyAnyAdmin, async (req, res) => {
+  try {
+    const { bookingId } = req.params;
+    const { emailOverride } = req.body || {};
+
+    const found = await pool.query('SELECT * FROM welcome2027_registrations WHERE LOWER(booking_id) = LOWER($1) LIMIT 1', [bookingId]);
+    if (!found.rows.length) {
+      return res.status(404).json({ success: false, message: 'Booking ID not found' });
+    }
+
+    let booking = await ensureEncryptedQR(found.rows[0]);
+    const targetEmail = (emailOverride ? String(emailOverride).trim().toLowerCase() : booking.email || '').trim();
+
+    if (!targetEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(targetEmail)) {
+      return res.status(400).json({ success: false, message: 'Valid email address is required to send QR pass' });
+    }
+
+    if (emailOverride && targetEmail !== booking.email) {
+      await pool.query('UPDATE welcome2027_registrations SET email = $1, updated_at = NOW() WHERE booking_id = $2', [
+        targetEmail,
+        booking.booking_id,
+      ]);
+      booking = { ...booking, email: targetEmail };
+    }
+
+    const emailResult = await sendWelcome2027BookingEmail(formatBookingRecord(booking), booking.qr_code);
+    if (emailResult.success) {
+      await pool.query(
+        "UPDATE welcome2027_registrations SET email_sent = TRUE, email_sent_at = NOW(), email_error = '', updated_at = NOW() WHERE booking_id = $1",
+        [booking.booking_id]
+      );
+      const updated = await pool.query('SELECT * FROM welcome2027_registrations WHERE booking_id = $1 LIMIT 1', [booking.booking_id]);
+      return res.json({
+        success: true,
+        message: `Booking ID (${booking.booking_id}) & Encrypted QR sent to ${targetEmail}`,
+        data: { booking: formatBookingRecord(updated.rows[0]) },
+      });
+    }
+
+    await pool.query('UPDATE welcome2027_registrations SET email_error = $1, updated_at = NOW() WHERE booking_id = $2', [
+      emailResult.error || 'SMTP failure',
+      booking.booking_id,
+    ]);
+    return res.status(200).json({
+      success: false,
+      message: `Email delivery failed: ${emailResult.error}`,
+    });
+  } catch (err) {
+    console.error('Send QR email error:', err);
+    res.status(500).json({ success: false, message: 'Failed to send QR email' });
+  }
+});
+
+// --------------------------------------------------
+// PATCH /api/welcome2027/registrations/:bookingId/status
+// --------------------------------------------------
+router.patch('/registrations/:bookingId/status', verifyAnyAdmin, async (req, res) => {
+  try {
+    const { bookingId } = req.params;
+    const { entryStatus, paymentStatus } = req.body;
+
+    const existing = await pool.query('SELECT * FROM welcome2027_registrations WHERE LOWER(booking_id) = LOWER($1) LIMIT 1', [bookingId]);
+    if (!existing.rows.length) {
+      return res.status(404).json({ success: false, message: 'Booking not found' });
+    }
+
+    const current = formatBookingRecord(existing.rows[0]);
+    const updates = [];
+    const params = [];
+    const adminName = req.adminUser?.name || req.adminUser?.email || 'Admin';
+
+    if (entryStatus && ['BOOKED', 'PARTIAL', 'ATTENDED', 'CANCELLED'].includes(String(entryStatus).toUpperCase())) {
+      const normalized = String(entryStatus).toUpperCase();
+      params.push(normalized);
+      updates.push(`entry_status = $${params.length}`);
+
+      if (normalized === 'ATTENDED' && current.total_remaining > 0) {
+        const nextLogs = [
+          ...current.entry_logs_parsed,
+          {
+            batch: current.entry_logs_parsed.length + 1,
+            adults: current.adults_remaining,
+            kids: current.kids_remaining,
+            total: current.total_remaining,
+            note: 'Full remaining check-in',
+            verifiedBy: adminName,
+            verifiedAt: new Date().toISOString(),
+          },
+        ];
+        params.push(current.adult_count);
+        updates.push(`adults_entered = $${params.length}`);
+        params.push(current.kids_count);
+        updates.push(`kids_entered = $${params.length}`);
+        params.push(JSON.stringify(nextLogs));
+        updates.push(`entry_logs = $${params.length}`);
+        params.push(adminName);
+        updates.push(`verified_by = $${params.length}, verified_at = NOW()`);
+      } else if (normalized === 'BOOKED') {
+        updates.push("adults_entered = 0, kids_entered = 0, entry_logs = '[]', verified_by = '', verified_at = NULL");
+      }
+    }
+
+    if (paymentStatus && ['PAID', 'PENDING'].includes(String(paymentStatus).toUpperCase())) {
+      params.push(String(paymentStatus).toUpperCase());
+      updates.push(`payment_status = $${params.length}`);
+    }
+
+    if (!updates.length) {
+      return res.status(400).json({ success: false, message: 'No valid status field provided' });
+    }
+
+    updates.push('updated_at = NOW()');
+    params.push(current.booking_id);
+
+    await pool.query(
+      `UPDATE welcome2027_registrations SET ${updates.join(', ')} WHERE booking_id = $${params.length}`,
+      params
+    );
+
+    const updated = await pool.query('SELECT * FROM welcome2027_registrations WHERE booking_id = $1 LIMIT 1', [current.booking_id]);
+    res.json({ success: true, message: 'Status updated cleanly', data: { booking: formatBookingRecord(updated.rows[0]) } });
+  } catch (err) {
+    console.error('Update registration status error:', err);
+    res.status(500).json({ success: false, message: 'Failed to update status' });
+  }
+});
+
+// --------------------------------------------------
+// DELETE /api/welcome2027/registrations/:bookingId
+// --------------------------------------------------
+router.delete('/registrations/:bookingId', verifyAnyAdmin, async (req, res) => {
+  try {
+    const { bookingId } = req.params;
+    const del = await pool.query('DELETE FROM welcome2027_registrations WHERE LOWER(booking_id) = LOWER($1)', [bookingId]);
+    if (!del.rowCount) {
+      return res.status(404).json({ success: false, message: 'Booking not found' });
+    }
+    res.json({ success: true, message: `Booking ${bookingId} deleted` });
+  } catch (err) {
+    console.error('Delete registration error:', err);
+    res.status(500).json({ success: false, message: 'Failed to delete registration' });
+  }
+});
+
+// --------------------------------------------------
+// Shared Lookup Helper for Encrypted ?a=... OR Direct booking_id
+// --------------------------------------------------
+async function resolveAndServePass(rawIdentifier, res, isEncryptedQuery = false) {
+  if (!rawIdentifier) {
+    return res.status(400).json({ success: false, message: 'Missing booking token or ID' });
+  }
+
+  let resolvedBookingId = null;
+  let decryptedFromToken = false;
+
+  if (isEncryptedQuery) {
+    resolvedBookingId = decryptBookingToken(rawIdentifier);
+    decryptedFromToken = Boolean(resolvedBookingId);
+  } else {
+    const tryDecrypt = decryptBookingToken(rawIdentifier);
+    if (tryDecrypt) {
+      resolvedBookingId = tryDecrypt;
+      decryptedFromToken = true;
+    } else {
+      resolvedBookingId = rawIdentifier;
+    }
+  }
+
+  if (!resolvedBookingId) {
+    return res.status(404).json({ success: false, message: 'Invalid or corrupted encrypted booking pass token' });
+  }
+
+  const found = await pool.query(
+    'SELECT booking_id, name, email, phone, guest_type, adult_count, kids_count, total_headcount, adults_entered, kids_entered, entry_logs, pricing_tier, total_amount, payment_method, payment_status, entry_status, encrypted_token, qr_payload, qr_code, verified_at, verified_by, created_at FROM welcome2027_registrations WHERE LOWER(booking_id) = LOWER($1) LIMIT 1',
+    [resolvedBookingId]
+  );
+
+  if (!found.rows.length) {
+    return res.status(404).json({ success: false, message: 'Booking ID not found' });
+  }
+
+  const upgraded = await ensureEncryptedQR(found.rows[0]);
+  return res.json({
+    success: true,
+    data: {
+      booking: formatBookingRecord(upgraded),
+      decryptedFromToken,
+    },
+  });
+}
+
+// GET /api/welcome2027/verify?a=<encrypted>  OR  ?booking_id=...
+router.get('/verify', async (req, res) => {
+  try {
+    const { a, booking_id } = req.query;
+    if (a) {
+      return await resolveAndServePass(a, res, true);
+    }
+    if (booking_id) {
+      return await resolveAndServePass(booking_id, res, false);
+    }
+    return res.status(400).json({ success: false, message: 'Pass query parameter ?a= or ?booking_id= is required' });
+  } catch (err) {
+    console.error('Verify pass error:', err);
+    res.status(500).json({ success: false, message: 'Failed to verify booking' });
+  }
+});
+
+// GET /api/welcome2027/verify/:bookingId (backwards compatible + supports encrypted token in param)
+router.get('/verify/:bookingId', async (req, res) => {
+  try {
+    return await resolveAndServePass(req.params.bookingId, res, false);
+  } catch (err) {
+    console.error('Verify booking param error:', err);
+    res.status(500).json({ success: false, message: 'Failed to verify booking' });
+  }
+});
+
+module.exports = router;

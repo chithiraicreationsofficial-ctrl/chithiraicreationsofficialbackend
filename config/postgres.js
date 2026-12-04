@@ -246,6 +246,59 @@ async function initPostgres() {
     );
   `);
 
+  // 5. welcome2027_registrations table (Admin Manual Entry + QR + GST/Discount)
+  await query(`
+    CREATE TABLE IF NOT EXISTS welcome2027_registrations (
+      id SERIAL PRIMARY KEY,
+      booking_id VARCHAR(64) UNIQUE NOT NULL,
+      name VARCHAR(255) NOT NULL,
+      email VARCHAR(255) DEFAULT '',
+      phone VARCHAR(25) NOT NULL,
+      guest_type VARCHAR(50) NOT NULL DEFAULT 'Adult',
+      adult_count INTEGER NOT NULL DEFAULT 0,
+      kids_count INTEGER NOT NULL DEFAULT 0,
+      total_headcount INTEGER NOT NULL DEFAULT 0,
+      pricing_tier VARCHAR(80) NOT NULL DEFAULT 'Standard (₹1,999)',
+      unit_price NUMERIC(10,2) NOT NULL DEFAULT 1999,
+      base_amount NUMERIC(12,2) NOT NULL DEFAULT 0,
+      discount_percent NUMERIC(6,2) NOT NULL DEFAULT 0,
+      discount_amount NUMERIC(12,2) NOT NULL DEFAULT 0,
+      taxable_amount NUMERIC(12,2) NOT NULL DEFAULT 0,
+      gst_percent NUMERIC(6,2) NOT NULL DEFAULT 0,
+      gst_amount NUMERIC(12,2) NOT NULL DEFAULT 0,
+      total_amount NUMERIC(12,2) NOT NULL DEFAULT 0,
+      payment_method VARCHAR(50) NOT NULL DEFAULT 'Cash',
+      payment_status VARCHAR(50) NOT NULL DEFAULT 'PAID',
+      entry_status VARCHAR(50) NOT NULL DEFAULT 'BOOKED',
+      adults_entered INTEGER NOT NULL DEFAULT 0,
+      kids_entered INTEGER NOT NULL DEFAULT 0,
+      entry_logs TEXT DEFAULT '[]',
+      encrypted_token TEXT DEFAULT '',
+      qr_payload TEXT DEFAULT '',
+      qr_code TEXT DEFAULT '',
+      email_sent BOOLEAN DEFAULT FALSE,
+      email_sent_at TIMESTAMP,
+      email_error TEXT DEFAULT '',
+      notes TEXT DEFAULT '',
+      created_by VARCHAR(255) DEFAULT 'Admin',
+      verified_by VARCHAR(255) DEFAULT '',
+      verified_at TIMESTAMP,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
+  `);
+
+  // Safe migration for existing tables missing new split-entry/encrypted columns
+  const alterCols = [
+    "ALTER TABLE welcome2027_registrations ADD COLUMN adults_entered INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE welcome2027_registrations ADD COLUMN kids_entered INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE welcome2027_registrations ADD COLUMN entry_logs TEXT DEFAULT '[]'",
+    "ALTER TABLE welcome2027_registrations ADD COLUMN encrypted_token TEXT DEFAULT ''",
+  ];
+  for (const ddl of alterCols) {
+    try { await query(ddl); } catch (_) {}
+  }
+
   // ==========================================
   // SEED ADMINS & CHEF
   // ==========================================
