@@ -269,6 +269,7 @@ async function initPostgres() {
       total_amount NUMERIC(12,2) NOT NULL DEFAULT 0,
       payment_method VARCHAR(50) NOT NULL DEFAULT 'Cash',
       payment_status VARCHAR(50) NOT NULL DEFAULT 'PAID',
+      payment_screenshot TEXT DEFAULT '',
       entry_status VARCHAR(50) NOT NULL DEFAULT 'BOOKED',
       adults_entered INTEGER NOT NULL DEFAULT 0,
       kids_entered INTEGER NOT NULL DEFAULT 0,
@@ -294,6 +295,7 @@ async function initPostgres() {
     "ALTER TABLE welcome2027_registrations ADD COLUMN kids_entered INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE welcome2027_registrations ADD COLUMN entry_logs TEXT DEFAULT '[]'",
     "ALTER TABLE welcome2027_registrations ADD COLUMN encrypted_token TEXT DEFAULT ''",
+    "ALTER TABLE welcome2027_registrations ADD COLUMN payment_screenshot TEXT DEFAULT ''",
   ];
   for (const ddl of alterCols) {
     try { await query(ddl); } catch (_) {}

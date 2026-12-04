@@ -1,10 +1,93 @@
 const express = require('express');
 const router = express.Router();
 const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
+const multer = require('multer');
 const jwt = require('jsonwebtoken');
 const QRCode = require('qrcode');
 const { pool } = require('../config/postgres');
+const PaymentFile = require('../models/PaymentFile');
 const { sendWelcome2027BookingEmail } = require('../services/emailService');
+
+const isServerless = !!(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
+const uploadDir = isServerless
+  ? path.join('/tmp', 'uploads', 'payments')
+  : path.join(__dirname, '../uploads/payments');
+
+try {
+  if (!fs.existsSync(uploadDir)) {
+    fs.mkdirSync(uploadDir, { recursive: true });
+  }
+} catch (_) {}
+
+const storage = multer.diskStorage({
+  destination: function (req, file, cb) {
+    try {
+      if (!fs.existsSync(uploadDir)) {
+        fs.mkdirSync(uploadDir, { recursive: true });
+      }
+    } catch (_) {}
+    cb(null, uploadDir);
+  },
+  filename: function (req, file, cb) {
+    const ext = path.extname(file.originalname || '.jpg').toLowerCase() || '.jpg';
+    cb(null, `w27-upi-${Date.now()}-${Math.round(Math.random() * 1e6)}${ext}`);
+  },
+});
+
+const uploadUpiProof = multer({
+  storage,
+  limits: { fileSize: 10 * 1024 * 1024 },
+  fileFilter: (req, file, cb) => {
+    const allowed = /jpeg|jpg|png|webp|heic/;
+    const ext = path.extname(file.originalname || '').toLowerCase().replace('.', '');
+    const mime = String(file.mimetype || '').toLowerCase();
+    if (allowed.test(ext) || mime.startsWith('image/')) {
+      cb(null, true);
+    } else {
+      cb(new Error('Only image files (JPG, PNG, WEBP) are allowed for UPI payment screenshots'));
+    }
+  },
+});
+
+function handleOptionalUpload(req, res, next) {
+  const ct = String(req.headers['content-type'] || '').toLowerCase();
+  if (ct.includes('multipart/form-data')) {
+    return uploadUpiProof.single('paymentScreenshot')(req, res, (err) => {
+      if (err) {
+        return res.status(400).json({ success: false, message: err.message || 'Invalid screenshot upload' });
+      }
+      next();
+    });
+  }
+  return next();
+}
+
+async function persistPaymentScreenshot(file) {
+  if (!file || !file.path) return '';
+  const urlPath = `/uploads/payments/${file.filename}`;
+  try {
+    const fileBuffer = fs.readFileSync(file.path);
+    await pool.query(
+      `INSERT INTO payment_files (filename, mime_type, data, size)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (filename) DO UPDATE
+       SET data = EXCLUDED.data, mime_type = EXCLUDED.mime_type`,
+      [file.filename, file.mimetype || 'image/jpeg', fileBuffer, file.size || fileBuffer.length]
+    );
+    try {
+      await PaymentFile.findOneAndUpdate(
+        { filename: file.filename },
+        { filename: file.filename, mimeType: file.mimetype || 'image/jpeg', data: fileBuffer, size: file.size || fileBuffer.length },
+        { upsert: true }
+      );
+    } catch (_) {}
+  } catch (err) {
+    console.error('Failed to persist Welcome 2027 UPI screenshot to DB:', err.message);
+  }
+  return urlPath;
+}
 
 const ADMIN_JWT_SECRET = process.env.ADMIN_JWT_SECRET || 'your_admin_jwt_secret_key_here';
 const EVENT_JWT_SECRET = process.env.JWT_SECRET || 'event_mgmt_super_secret_jwt_key_2026';
@@ -412,7 +495,7 @@ router.get('/registrations', verifyAnyAdmin, async (req, res) => {
 // --------------------------------------------------
 // POST /api/welcome2027/registrations
 // --------------------------------------------------
-router.post('/registrations', verifyAnyAdmin, async (req, res) => {
+router.post('/registrations', verifyAnyAdmin, handleOptionalUpload, async (req, res) => {
   try {
     const {
       name,
@@ -432,28 +515,41 @@ router.post('/registrations', verifyAnyAdmin, async (req, res) => {
       sendEmail = true,
     } = req.body;
 
+    const shouldSendEmail = sendEmail === true || sendEmail === 'true';
+
     if (!name || !name.trim()) {
+      if (req.file) fs.unlink(req.file.path, () => {});
       return res.status(400).json({ success: false, message: 'Customer name is required' });
     }
 
     const cleanPhone = String(phone || '').replace(/\D/g, '');
     if (cleanPhone.length < 10) {
+      if (req.file) fs.unlink(req.file.path, () => {});
       return res.status(400).json({ success: false, message: 'Valid 10-digit phone number is required' });
     }
 
     const cleanEmail = String(email || '').trim().toLowerCase();
-    if (sendEmail && (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail))) {
+    if (shouldSendEmail && (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail))) {
+      if (req.file) fs.unlink(req.file.path, () => {});
       return res.status(400).json({ success: false, message: 'Valid email address is required to send Booking ID & QR' });
     }
     if (cleanEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      if (req.file) fs.unlink(req.file.path, () => {});
       return res.status(400).json({ success: false, message: 'Please enter a valid email format' });
     }
 
     const adults = Math.max(0, parseInt(adultCount, 10) || 0);
     const kids = Math.max(0, parseInt(kidsCount, 10) || 0);
     if (adults + kids <= 0) {
+      if (req.file) fs.unlink(req.file.path, () => {});
       return res.status(400).json({ success: false, message: 'Select at least 1 Adult (11+) or Kid (4-10)' });
     }
+
+    if (String(paymentMethod).toUpperCase() === 'UPI' && !req.file) {
+      return res.status(400).json({ success: false, message: 'UPI payment screenshot is required when payment method is UPI' });
+    }
+
+    const paymentScreenshotUrl = req.file ? await persistPaymentScreenshot(req.file) : '';
 
     const billing = calculateBilling({
       adultCount: adults,
@@ -477,7 +573,7 @@ router.post('/registrations', verifyAnyAdmin, async (req, res) => {
         pricing_tier, unit_price, base_amount,
         discount_percent, discount_amount, taxable_amount,
         gst_percent, gst_amount, total_amount,
-        payment_method, payment_status, entry_status,
+        payment_method, payment_status, payment_screenshot, entry_status,
         adults_entered, kids_entered, entry_logs,
         encrypted_token, qr_payload, qr_code, notes, created_by
       ) VALUES (
@@ -486,9 +582,9 @@ router.post('/registrations', verifyAnyAdmin, async (req, res) => {
         $9, $10, $11,
         $12, $13, $14,
         $15, $16, $17,
-        $18, $19, 'BOOKED',
+        $18, $19, $20, 'BOOKED',
         0, 0, '[]',
-        $20, $21, $22, $23, $24
+        $21, $22, $23, $24, $25
       )`,
       [
         bookingId,
@@ -510,6 +606,7 @@ router.post('/registrations', verifyAnyAdmin, async (req, res) => {
         billing.totalAmount,
         paymentMethod || 'Cash',
         String(paymentStatus || 'PAID').toUpperCase(),
+        paymentScreenshotUrl,
         encryptedToken,
         qrPayload,
         qrCode,
@@ -522,7 +619,7 @@ router.post('/registrations', verifyAnyAdmin, async (req, res) => {
     let savedRecord = formatBookingRecord(savedRes.rows[0]);
 
     let emailResult = { success: false, skipped: true };
-    if (sendEmail && cleanEmail) {
+    if (shouldSendEmail && cleanEmail) {
       emailResult = await sendWelcome2027BookingEmail(savedRecord, qrCode);
       if (emailResult.success) {
         await pool.query(
@@ -544,7 +641,7 @@ router.post('/registrations', verifyAnyAdmin, async (req, res) => {
       message:
         emailResult.success
           ? `Booking ${bookingId} created & QR pass emailed to ${cleanEmail}!`
-          : sendEmail && cleanEmail
+          : shouldSendEmail && cleanEmail
           ? `Booking ${bookingId} saved with encrypted QR, but email failed: ${emailResult.error}`
           : `Booking ${bookingId} created cleanly with encrypted QR code!`,
       data: {
@@ -553,6 +650,7 @@ router.post('/registrations', verifyAnyAdmin, async (req, res) => {
       },
     });
   } catch (err) {
+    if (req.file) fs.unlink(req.file.path, () => {});
     console.error('Create Welcome 2027 registration error:', err);
     res.status(500).json({ success: false, message: err.message || 'Failed to create registration' });
   }
