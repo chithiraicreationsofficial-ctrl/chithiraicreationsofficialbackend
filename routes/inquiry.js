@@ -67,24 +67,27 @@ router.get("/", async (req, res) => {
 
         // Check if phone numbers are registered in diwali_registrations
         if (inquiries.length > 0) {
-          const phones = inquiries.map((r) => r.phone);
-          const regResult = await pool.query(
-            `SELECT phone, registration_id, token, sweet_name, category, status 
-             FROM diwali_registrations 
-             WHERE phone = ANY($1::varchar[])`,
-            [phones]
-          );
+          const phones = [...new Set(inquiries.map((r) => r.phone).filter(Boolean))];
+          if (phones.length > 0) {
+            const placeholders = phones.map((_, i) => `$${i + 1}`).join(", ");
+            const regResult = await pool.query(
+              `SELECT phone, registration_id, token, sweet_name, category, status 
+               FROM diwali_registrations 
+               WHERE phone IN (${placeholders})`,
+              phones
+            );
 
-          const regMap = {};
-          regResult.rows.forEach((reg) => {
-            regMap[reg.phone] = reg;
-          });
+            const regMap = {};
+            regResult.rows.forEach((reg) => {
+              regMap[reg.phone] = reg;
+            });
 
-          inquiries = inquiries.map((inq) => ({
-            ...inq,
-            diwaliRegistration: regMap[inq.phone] || null,
-            isRegisteredUser: !!regMap[inq.phone] || inq.status === "REGISTERED",
-          }));
+            inquiries = inquiries.map((inq) => ({
+              ...inq,
+              diwaliRegistration: regMap[inq.phone] || null,
+              isRegisteredUser: !!regMap[inq.phone] || inq.status === "REGISTERED",
+            }));
+          }
         }
       } catch (pgError) {
         console.warn("Postgres query failed for inquiries, falling back to Mongo:", pgError.message);
