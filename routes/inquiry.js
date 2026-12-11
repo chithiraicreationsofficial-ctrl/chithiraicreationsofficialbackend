@@ -1,8 +1,12 @@
 const express = require("express");
 const router = express.Router();
+const mongoose = require("mongoose");
 const { pool } = require("../config/postgres");
 const Inquiry = require("../models/Inquiry");
 const { adminAuth } = require("../middleware/auth");
+
+const isMongoReady = () => mongoose.connection && mongoose.connection.readyState === 1;
+const normalizeLast10 = (val) => String(val || "").replace(/\D/g, "").slice(-10);
 
 // Clean phone helper: removes spaces, dashes, parentheses
 const cleanPhone = (phone) => {
@@ -65,27 +69,44 @@ router.get("/", async (req, res) => {
         const result = await pool.query(query, params);
         inquiries = result.rows;
 
-        // Check if phone numbers are registered in diwali_registrations
+        // Enrich inquiries with matching Welcome 2027 (New Year) bookings cleanly
         if (inquiries.length > 0) {
-          const phones = [...new Set(inquiries.map((r) => r.phone).filter(Boolean))];
-          if (phones.length > 0) {
-            const placeholders = phones.map((_, i) => `$${i + 1}`).join(", ");
-            const regResult = await pool.query(
-              `SELECT phone, registration_id, token, sweet_name, category, status 
-               FROM diwali_registrations 
-               WHERE phone IN (${placeholders})`,
-              phones
-            );
+          try {
+            const phones = [...new Set(inquiries.map((r) => r.phone).filter(Boolean))];
+            if (phones.length > 0) {
+              const regResult = await pool.query(
+                `SELECT booking_id, name, phone, adult_count, kids_count, total_headcount, total_amount, payment_status, entry_status
+                 FROM welcome2027_registrations`
+              );
 
-            const regMap = {};
-            regResult.rows.forEach((reg) => {
-              regMap[reg.phone] = reg;
-            });
+              const regByExact = {};
+              const regByLast10 = {};
+              (regResult.rows || []).forEach((reg) => {
+                if (reg.phone) {
+                  regByExact[reg.phone] = reg;
+                  const last10 = normalizeLast10(reg.phone);
+                  if (last10) regByLast10[last10] = reg;
+                }
+              });
 
+              inquiries = inquiries.map((inq) => {
+                const match =
+                  regByExact[inq.phone] ||
+                  regByLast10[normalizeLast10(inq.phone)] ||
+                  null;
+                return {
+                  ...inq,
+                  welcome2027Registration: match,
+                  isRegisteredUser: !!match || inq.status === "REGISTERED",
+                };
+              });
+            }
+          } catch (lookupErr) {
+            console.warn("Welcome 2027 booking lookup skipped:", lookupErr.message);
             inquiries = inquiries.map((inq) => ({
               ...inq,
-              diwaliRegistration: regMap[inq.phone] || null,
-              isRegisteredUser: !!regMap[inq.phone] || inq.status === "REGISTERED",
+              welcome2027Registration: null,
+              isRegisteredUser: inq.status === "REGISTERED",
             }));
           }
         }
@@ -95,7 +116,7 @@ router.get("/", async (req, res) => {
       }
     }
 
-    if (!usePostgres) {
+    if (!usePostgres && isMongoReady()) {
       // MongoDB Fallback
       let query = {};
       if (search && search.trim()) {
@@ -202,7 +223,7 @@ router.get("/stats", async (req, res) => {
       }
     }
 
-    if (!usePostgres) {
+    if (!usePostgres && isMongoReady()) {
       // MongoDB fallback stats
       let query = {};
       if (startDate || endDate) {
@@ -292,18 +313,20 @@ router.post("/", async (req, res) => {
             [newCallCount, updatedName, combinedNotes, existing.id]
           );
 
-          // Dual-save Mongo
-          try {
-            await Inquiry.findOneAndUpdate(
-              { phone: cleanedPhone },
-              {
-                callCount: newCallCount,
-                name: updatedName,
-                notes: combinedNotes,
-                lastCalledAt: new Date(),
-              }
-            );
-          } catch (e) {}
+          // Dual-save Mongo (only if connected)
+          if (isMongoReady()) {
+            try {
+              await Inquiry.findOneAndUpdate(
+                { phone: cleanedPhone },
+                {
+                  callCount: newCallCount,
+                  name: updatedName,
+                  notes: combinedNotes,
+                  lastCalledAt: new Date(),
+                }
+              );
+            } catch (e) {}
+          }
 
           return res.json({
             success: true,
@@ -313,15 +336,22 @@ router.post("/", async (req, res) => {
           });
         }
 
-        // Check if this phone number is already registered in diwali_registrations
-        const diwaliCheck = await pool.query(
-          "SELECT registration_id, name, token, sweet_name, category FROM diwali_registrations WHERE phone = $1 LIMIT 1",
-          [cleanedPhone]
-        );
+        // Check if this phone number already has a Welcome 2027 New Year booking
+        let matchedBooking = null;
+        try {
+          const last10 = normalizeLast10(cleanedPhone);
+          const bookingCheck = await pool.query(
+            "SELECT booking_id, name, phone FROM welcome2027_registrations WHERE phone = $1 OR phone LIKE $2 LIMIT 1",
+            [cleanedPhone, `%${last10}`]
+          );
+          if (bookingCheck.rows.length > 0) {
+            matchedBooking = bookingCheck.rows[0];
+          }
+        } catch (_) {}
 
-        const isDiwaliRegistered = diwaliCheck.rows.length > 0;
-        const initialStatus = isDiwaliRegistered ? "REGISTERED" : formattedStatus;
-        const callerName = name && name.trim() ? name.trim() : (isDiwaliRegistered ? diwaliCheck.rows[0].name : "");
+        const isBooked = !!matchedBooking;
+        const initialStatus = isBooked ? "REGISTERED" : formattedStatus;
+        const callerName = name && name.trim() ? name.trim() : (isBooked ? matchedBooking.name : "");
 
         const insertResult = await pool.query(
           `INSERT INTO inquiries (phone, name, status, call_count, notes, source, last_called_at, created_at, updated_at)
@@ -330,23 +360,25 @@ router.post("/", async (req, res) => {
           [cleanedPhone, callerName, initialStatus, notes.trim(), source || "Direct Call"]
         );
 
-        // Dual-save Mongo
-        try {
-          await Inquiry.create({
-            phone: cleanedPhone,
-            name: callerName,
-            status: initialStatus,
-            callCount: 1,
-            notes: notes.trim(),
-            source: source || "Direct Call",
-          });
-        } catch (e) {}
+        // Dual-save Mongo (only if connected)
+        if (isMongoReady()) {
+          try {
+            await Inquiry.create({
+              phone: cleanedPhone,
+              name: callerName,
+              status: initialStatus,
+              callCount: 1,
+              notes: notes.trim(),
+              source: source || "Direct Call",
+            });
+          } catch (e) {}
+        }
 
         return res.json({
           success: true,
           isExisting: false,
-          message: isDiwaliRegistered
-            ? "Number added! Matched with an existing Diwali Registration."
+          message: isBooked
+            ? `Number added! Matched with Welcome 2027 booking ${matchedBooking.booking_id}.`
             : "New inquiry added successfully with status 'Inquiry'.",
           data: insertResult.rows[0],
         });
@@ -441,10 +473,12 @@ router.patch("/:id/status", async (req, res) => {
 
         const updated = updateResult.rows[0];
 
-        // Dual-update Mongo
-        try {
-          await Inquiry.findOneAndUpdate({ phone: updated.phone }, { status: formattedStatus });
-        } catch (e) {}
+        // Dual-update Mongo (only if connected)
+        if (isMongoReady()) {
+          try {
+            await Inquiry.findOneAndUpdate({ phone: updated.phone }, { status: formattedStatus });
+          } catch (e) {}
+        }
 
         return res.json({
           success: true,
@@ -653,9 +687,11 @@ router.delete("/:id", async (req, res) => {
           return res.status(200).json({ success: false, message: "Inquiry not found" });
         }
 
-        try {
-          await Inquiry.findOneAndDelete({ phone: result.rows[0].phone });
-        } catch (e) {}
+        if (isMongoReady()) {
+          try {
+            await Inquiry.findOneAndDelete({ phone: result.rows[0].phone });
+          } catch (e) {}
+        }
 
         return res.json({
           success: true,

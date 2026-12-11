@@ -618,6 +618,17 @@ router.post('/registrations', verifyAnyAdmin, handleOptionalUpload, async (req, 
     const savedRes = await pool.query('SELECT * FROM welcome2027_registrations WHERE booking_id = $1 LIMIT 1', [bookingId]);
     let savedRecord = formatBookingRecord(savedRes.rows[0]);
 
+    // Auto-mark matching Welcome 2027 Inquiry numbers as REGISTERED (Booked)
+    try {
+      const last10 = String(cleanPhone || '').replace(/\D/g, '').slice(-10);
+      if (last10) {
+        await pool.query(
+          `UPDATE inquiries SET status = 'REGISTERED', updated_at = CURRENT_TIMESTAMP WHERE phone = $1 OR phone LIKE $2`,
+          [cleanPhone, `%${last10}`]
+        );
+      }
+    } catch (_) {}
+
     let emailResult = { success: false, skipped: true };
     if (shouldSendEmail && cleanEmail) {
       emailResult = await sendWelcome2027BookingEmail(savedRecord, qrCode);
