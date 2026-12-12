@@ -75,7 +75,6 @@
 // middleware/auth.js
 const jwt = require("jsonwebtoken");
 const User = require("../models/User");
-const Admin = require("../models/Admin");
 const { pool } = require("../config/postgres");
 
 const ADMIN_JWT_SECRET = process.env.ADMIN_JWT_SECRET || "your_admin_jwt_secret_key_here";
@@ -222,33 +221,10 @@ const adminAuth = async (req, res, next) => {
       } catch (pgErr) {}
     }
 
-    // 2. Fallback to MongoDB
-    let admin = null;
-    try {
-      admin = await Admin.findOne({
-        _id: decoded.adminId,
-        email: decoded.email,
-        isActive: true,
-      }).maxTimeMS(4000);
-    } catch (mErr) {}
-
-    if (!admin) {
-      return res.status(200).json({
-        success: false,
-        message: "Admin account not found or inactive",
-      });
-    }
-
-    // Add admin info from database to request
-    req.admin = {
-      ...decoded,
-      adminId: admin._id,
-      email: admin.email,
-      name: admin.name,
-      role: admin.role,
-    };
-
-    next();
+    return res.status(200).json({
+      success: false,
+      message: "Admin account not found or inactive in PostgreSQL",
+    });
   } catch (error) {
     console.error("Admin auth error:", error);
 

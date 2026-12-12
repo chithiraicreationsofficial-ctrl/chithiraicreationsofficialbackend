@@ -5,8 +5,7 @@ const path = require('path');
 const fs = require('fs');
 require('dotenv').config();
 
-const connectDB = require('./config/database');
-const { initPostgres } = require('./config/postgres');
+const { ensurePostgresReady } = require('./config/postgres');
 const { initEventManagementDb } = require('./config/eventManagementDb');
 
 // Route imports
@@ -22,9 +21,8 @@ const welcome2027Routes = require('./routes/welcome2027');
 
 const app = express();
 
-// Initialize Database Connections
-connectDB();
-initPostgres();
+// Initialize PostgreSQL Database Connections (MongoDB disabled; PostgreSQL only)
+ensurePostgresReady().catch(e => console.error('PostgreSQL init error:', e.message));
 initEventManagementDb().catch(e => console.error('Event Management DB init error:', e.message));
 
 // Security Headers
@@ -58,13 +56,18 @@ app.use(cors({
   allowedHeaders: ["Content-Type", "Authorization", "X-Requested-With", "X-Role", "x-role", "*"]
 }));
 
-// Global API Request Logger for observability
-app.use('/api', (req, res, next) => {
+// Global API Request Logger & ensure PostgreSQL schema is ready on serverless cold start
+app.use('/api', async (req, res, next) => {
   const start = Date.now();
   res.on('finish', () => {
     const duration = Date.now() - start;
     console.log(`[API] ${req.method} ${req.originalUrl} - ${res.statusCode} (${duration}ms)`);
   });
+  try {
+    await ensurePostgresReady();
+  } catch (err) {
+    console.error('PostgreSQL readiness error:', err.message);
+  }
   next();
 });
 
@@ -95,6 +98,7 @@ app.get('/uploads/payments/:filename', async (req, res) => {
 
   // 2. Fetch persistent binary file from PostgreSQL
   try {
+    await ensurePostgresReady();
     const { pool } = require('./config/postgres');
     const result = await pool.query(
       'SELECT mime_type, data FROM payment_files WHERE filename = $1 LIMIT 1',
@@ -110,17 +114,6 @@ app.get('/uploads/payments/:filename', async (req, res) => {
   } catch (pgErr) {
     console.error('Error fetching file from Postgres:', pgErr.message);
   }
-
-  // 3. Fallback to MongoDB
-  try {
-    const PaymentFile = require('./models/PaymentFile');
-    const mongoDoc = await PaymentFile.findOne({ filename });
-    if (mongoDoc && mongoDoc.data) {
-      res.setHeader('Content-Type', mongoDoc.mimeType || 'image/jpeg');
-      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-      return res.send(mongoDoc.data);
-    }
-  } catch (mErr) {}
 
   return res.status(404).json({
     success: false,

@@ -56,9 +56,7 @@ const upload = multer({
   fileFilter: fileFilter,
 });
 
-const PaymentFile = require("../models/PaymentFile");
-
-// Helper to persist uploaded files directly into database (survives Vercel ephemeral containers)
+// Helper to persist uploaded files directly into PostgreSQL
 const persistPaymentFile = async (file) => {
   if (!file || !file.path) return;
   try {
@@ -70,14 +68,6 @@ const persistPaymentFile = async (file) => {
        SET data = EXCLUDED.data, mime_type = EXCLUDED.mime_type`,
       [file.filename, file.mimetype, fileBuffer, file.size]
     );
-
-    try {
-      await PaymentFile.findOneAndUpdate(
-        { filename: file.filename },
-        { filename: file.filename, mimeType: file.mimetype, data: fileBuffer, size: file.size },
-        { upsert: true }
-      );
-    } catch (mErr) {}
   } catch (err) {
     console.error("Failed to persist payment file to database:", err.message);
   }

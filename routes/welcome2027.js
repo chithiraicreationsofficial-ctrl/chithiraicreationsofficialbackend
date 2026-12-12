@@ -5,13 +5,9 @@ const fs = require('fs');
 const path = require('path');
 const multer = require('multer');
 const jwt = require('jsonwebtoken');
-const mongoose = require('mongoose');
 const QRCode = require('qrcode');
 const { pool } = require('../config/postgres');
-const PaymentFile = require('../models/PaymentFile');
 const { sendWelcome2027BookingEmail } = require('../services/emailService');
-
-const isMongoReady = () => mongoose.connection && mongoose.connection.readyState === 1;
 
 const isServerless = !!(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
 const uploadDir = isServerless
@@ -79,15 +75,6 @@ async function persistPaymentScreenshot(file) {
        SET data = EXCLUDED.data, mime_type = EXCLUDED.mime_type`,
       [file.filename, file.mimetype || 'image/jpeg', fileBuffer, file.size || fileBuffer.length]
     );
-    if (isMongoReady()) {
-      try {
-        await PaymentFile.findOneAndUpdate(
-          { filename: file.filename },
-          { filename: file.filename, mimeType: file.mimetype || 'image/jpeg', data: fileBuffer, size: file.size || fileBuffer.length },
-          { upsert: true }
-        );
-      } catch (_) {}
-    }
   } catch (err) {
     console.error('Failed to persist Welcome 2027 UPI screenshot to DB:', err.message);
   }

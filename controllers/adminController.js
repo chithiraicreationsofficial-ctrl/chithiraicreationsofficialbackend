@@ -105,70 +105,12 @@ const adminController = {
           });
         }
       } catch (pgError) {
-        console.warn("PostgreSQL admin check error, attempting MongoDB fallback:", pgError.message);
+        console.warn("PostgreSQL admin check error:", pgError.message);
       }
 
-      // 2. Fallback to MongoDB (with strict 4s timeout)
-      let admin = null;
-      try {
-        admin = await Admin.findOne({ email: normalizedEmail, isActive: true }).maxTimeMS(4000);
-      } catch (mErr) {
-        console.warn("MongoDB admin query timed out or failed:", mErr.message);
-      }
-
-      if (!admin) {
-        return res.status(200).json({
-          success: false,
-          message: "Invalid credentials",
-        });
-      }
-
-      // Verify password
-      let isPasswordValid = await admin.verifyPassword(cleanPassword);
-      if (!isPasswordValid && (admin.role === "chef" || admin.email.includes("chef"))) {
-        const chefAllowed = ["chef@123!", "Chef@123!", "chef@123", "Chef@123", "chef@1234", "Chef@1234"];
-        if (chefAllowed.includes(cleanPassword)) {
-          isPasswordValid = true;
-        }
-      }
-      if (!isPasswordValid) {
-        return res.status(200).json({
-          success: false,
-          message: "Invalid credentials. Please check your password.",
-        });
-      }
-
-      // Update last login
-      admin.lastLogin = new Date();
-      await admin.save().catch(() => {});
-
-      // Generate admin JWT token directly (no MFA needed)
-      const token = jwt.sign(
-        {
-          adminId: admin._id,
-          email: admin.email,
-          name: admin.name,
-          role: admin.role,
-          loginTime: new Date(),
-        },
-        ADMIN_JWT_SECRET,
-        { expiresIn: "24h" }
-      );
-
-      return res.json({
-        success: true,
-        message: "Admin login successful",
-        data: {
-          token,
-          requires2FA: false,
-          admin: {
-            id: admin._id,
-            name: admin.name,
-            email: admin.email,
-            role: admin.role,
-            lastLogin: admin.lastLogin,
-          },
-        },
+      return res.status(200).json({
+        success: false,
+        message: "Invalid credentials",
       });
     } catch (error) {
       console.error("Admin login step 1 error:", error);
@@ -232,48 +174,9 @@ const adminController = {
         }
       } catch (err) {}
 
-      let admin = null;
-      try {
-        admin = await Admin.findOne({ email: normalizedEmail, isActive: true }).maxTimeMS(4000);
-      } catch (err) {}
-
-      if (!admin) {
-        return res.status(200).json({
-          success: false,
-          message: "Admin not found",
-        });
-      }
-
-      // Update last login
-      admin.lastLogin = new Date();
-      await admin.save().catch(() => {});
-
-      // Generate admin JWT token
-      const token = jwt.sign(
-        {
-          adminId: admin._id,
-          email: admin.email,
-          name: admin.name,
-          role: admin.role,
-          loginTime: new Date(),
-        },
-        ADMIN_JWT_SECRET,
-        { expiresIn: "24h" }
-      );
-
-      res.json({
-        success: true,
-        message: "Admin login successful",
-        data: {
-          token,
-          admin: {
-            id: admin._id,
-            name: admin.name,
-            email: admin.email,
-            role: admin.role,
-            lastLogin: admin.lastLogin,
-          },
-        },
+      return res.status(200).json({
+        success: false,
+        message: "Admin not found",
       });
     } catch (error) {
       console.error("Admin login step 2 error:", error);
@@ -334,42 +237,10 @@ const adminController = {
           }
         } catch (pgErr) {}
 
-        // 2. Fallback to MongoDB
-        let admin = null;
-        try {
-          admin = await Admin.findOne({ email: normalizedEmail, isActive: true }).maxTimeMS(4000);
-        } catch (err) {}
-
-        if (admin && (await admin.verifyPassword(password))) {
-          admin.lastLogin = new Date();
-          await admin.save().catch(() => {});
-
-          const token = jwt.sign(
-            {
-              adminId: admin._id,
-              email: admin.email,
-              name: admin.name,
-              role: admin.role,
-              loginTime: new Date(),
-            },
-            ADMIN_JWT_SECRET,
-            { expiresIn: "24h" }
-          );
-
-          return res.json({
-            success: true,
-            message: "Admin login successful",
-            data: {
-              token,
-              admin: {
-                id: admin._id,
-                name: admin.name,
-                email: admin.email,
-                role: admin.role,
-              },
-            },
-          });
-        }
+        return res.status(200).json({
+          success: false,
+          message: "Invalid credentials",
+        });
       }
 
       // Legacy 2FA fallback
@@ -436,18 +307,22 @@ const adminController = {
         });
       }
 
-      const admin = await Admin.findById(adminId);
-      if (!admin) {
+      const pgId = String(adminId || "").startsWith("pg_")
+        ? Number(String(adminId).replace("pg_", ""))
+        : null;
+      const pgRes = pgId
+        ? await pool.query("SELECT * FROM admins WHERE id = $1 AND is_active = true", [pgId])
+        : await pool.query("SELECT * FROM admins WHERE LOWER(email) = LOWER($1) AND is_active = true", [req.admin.email || ""]);
+
+      if (pgRes.rows.length === 0) {
         return res.status(200).json({
           success: false,
           message: "Admin not found",
         });
       }
 
-      // Verify current password
-      const isCurrentPasswordValid = await admin.verifyPassword(
-        currentPassword
-      );
+      const pgAdmin = pgRes.rows[0];
+      const isCurrentPasswordValid = await bcrypt.compare(currentPassword, pgAdmin.password);
       if (!isCurrentPasswordValid) {
         return res.status(200).json({
           success: false,
@@ -455,9 +330,11 @@ const adminController = {
         });
       }
 
-      // Update password
-      admin.password = newPassword;
-      await admin.save();
+      const newHash = await bcrypt.hash(newPassword, 10);
+      await pool.query("UPDATE admins SET password = $1, updated_at = NOW() WHERE id = $2", [
+        newHash,
+        pgAdmin.id,
+      ]);
 
       res.json({
         success: true,
@@ -472,43 +349,52 @@ const adminController = {
     }
   },
 
-  // Get admin profile
+  // Get admin profile (PostgreSQL only)
   async getProfile(req, res) {
     try {
       const adminId = req.admin.adminId;
+      const pgId = String(adminId || "").startsWith("pg_")
+        ? Number(String(adminId).replace("pg_", ""))
+        : null;
 
-      const admin = await Admin.findById(adminId).select(
-        "-password -twoFASecret -__v"
-      );
+      const pgRes = pgId
+        ? await pool.query(
+            "SELECT id, name, email, role, phone, last_login, created_at FROM admins WHERE id = $1 AND is_active = true",
+            [pgId]
+          )
+        : await pool.query(
+            "SELECT id, name, email, role, phone, last_login, created_at FROM admins WHERE LOWER(email) = LOWER($1) AND is_active = true",
+            [req.admin.email || ""]
+          );
 
-      if (!admin) {
+      if (pgRes.rows.length === 0) {
         return res.status(200).json({
           success: false,
           message: "Admin not found",
         });
       }
 
-      // Get admin stats
-      const ticketStats = await Ticket.aggregate([
-        { $match: { createdBy: admin._id } },
-        {
-          $group: {
-            _id: null,
-            totalTickets: { $sum: 1 },
-            totalRevenue: { $sum: "$totalAmount" },
-            attendedTickets: {
-              $sum: { $cond: [{ $eq: ["$status", "attended"] }, 1, 0] },
-            },
-            cashTickets: {
-              $sum: { $cond: [{ $eq: ["$paymentMethod", "cash"] }, 1, 0] },
-            },
-          },
-        },
-      ]);
+      const row = pgRes.rows[0];
+      const admin = {
+        id: `pg_${row.id}`,
+        name: row.name,
+        email: row.email,
+        role: row.role,
+        phone: row.phone,
+        lastLogin: row.last_login,
+        createdAt: row.created_at,
+      };
 
-      const stats = ticketStats[0] || {
-        totalTickets: 0,
-        totalRevenue: 0,
+      const statsRes = await pool.query(
+        `SELECT 
+           COUNT(*)::int as total_tickets,
+           COALESCE(SUM(total_amount), 0) as total_revenue
+         FROM welcome2027_registrations`
+      );
+      const s = statsRes.rows[0] || {};
+      const stats = {
+        totalTickets: Number(s.total_tickets || 0),
+        totalRevenue: Number(s.total_revenue || 0),
         attendedTickets: 0,
         cashTickets: 0,
       };
@@ -1746,37 +1632,21 @@ const freePassBookingCount =
         });
       }
 
-      const admins = await Admin.find()
-        .select("-password -twoFASecret -__v")
-        .sort({ createdAt: -1 });
-
-      // Get stats for each admin
-      const adminsWithStats = await Promise.all(
-        admins.map(async (admin) => {
-          const stats = await Ticket.aggregate([
-            { $match: { createdBy: admin._id } },
-            {
-              $group: {
-                _id: null,
-                totalTickets: { $sum: 1 },
-                totalRevenue: { $sum: "$totalAmount" },
-                cashTickets: {
-                  $sum: { $cond: [{ $eq: ["$paymentMethod", "cash"] }, 1, 0] },
-                },
-              },
-            },
-          ]);
-
-          return {
-            ...admin.toObject(),
-            stats: stats[0] || {
-              totalTickets: 0,
-              totalRevenue: 0,
-              cashTickets: 0,
-            },
-          };
-        })
+      const adminsRes = await pool.query(
+        "SELECT id, name, email, role, phone, is_active, last_login, created_at FROM admins ORDER BY created_at DESC"
       );
+      const adminsWithStats = (adminsRes.rows || []).map((a) => ({
+        _id: `pg_${a.id}`,
+        id: `pg_${a.id}`,
+        name: a.name,
+        email: a.email,
+        role: a.role,
+        phone: a.phone,
+        isActive: Boolean(a.is_active),
+        lastLogin: a.last_login,
+        createdAt: a.created_at,
+        stats: { totalTickets: 0, totalRevenue: 0, cashTickets: 0 },
+      }));
 
       res.json({
         success: true,

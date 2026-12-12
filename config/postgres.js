@@ -32,23 +32,33 @@ try {
   console.warn('⚠️ node:sqlite not available for Diwali database:', err.message);
 }
 
-const pgPool = new Pool({
-  host: process.env.PG_HOST || 'pg-1f2f3255-chithiraicreationsofficial.b.aivencloud.com',
-  port: Number(process.env.PG_PORT) || 10254,
-  database: process.env.PG_DATABASE || 'defaultdb',
-  user: process.env.PG_USER || 'avnadmin',
-  password: process.env.PG_PASSWORD,
-  ssl: {
-    rejectUnauthorized: false,
-  },
-  max: 10,
-  idleTimeoutMillis: 30000,
-  connectionTimeoutMillis: 3000, // Quick 3s timeout to fallback immediately if cloud PG is down
-});
+const connectionString = process.env.DATABASE_URL || process.env.PG_URI;
+const pgPool = new Pool(
+  connectionString
+    ? {
+        connectionString,
+        ssl: { rejectUnauthorized: false },
+        max: 10,
+        idleTimeoutMillis: 30000,
+        connectionTimeoutMillis: 6000,
+      }
+    : {
+        host: process.env.PG_HOST || 'pg-1f2f3255-chithiraicreationsofficial.b.aivencloud.com',
+        port: Number(process.env.PG_PORT) || 10254,
+        database: process.env.PG_DATABASE || 'defaultdb',
+        user: process.env.PG_USER || 'avnadmin',
+        password: process.env.PG_PASSWORD,
+        ssl: {
+          rejectUnauthorized: false,
+        },
+        max: 10,
+        idleTimeoutMillis: 30000,
+        connectionTimeoutMillis: 6000,
+      }
+);
 
 pgPool.on('error', (err) => {
-  // Silent fallback on pool error
-  useSqlite = true;
+  console.warn('PostgreSQL pool idle error:', err.message);
 });
 
 /**
@@ -325,78 +335,18 @@ async function initPostgres() {
     }
   }
 
-  // ==========================================
-  // SEED 41 OFFICIAL CONTEST PARTICIPANTS
-  // ==========================================
-  const regCountRes = await query("SELECT COUNT(*) as count FROM diwali_registrations");
-  const currentCount = parseInt(regCountRes.rows[0]?.count || 0, 10);
-
-  if (currentCount === 0) {
-    console.log("🌱 Seeding official 41 Diwali Contest contestants into database...");
-    const staticRoster = [
-      { token: 'REFP01', phone: '8056217029', name: 'Anupama balaji keloji', category: 'Photo Category', dish: 'Milk boli', district: 'Chennai' },
-      { token: 'REFP02', phone: '7397788978', name: 'Priyadharshini.R', category: 'Photo Category', dish: 'Rava laddu', district: 'Madurai' },
-      { token: 'REFP03', phone: '9042049021', name: 'P.Manicka Selvi', category: 'Photo Category', dish: 'Traditional Festive Sweet/Snack', district: 'Coimbatore' },
-      { token: 'REFP04', phone: '6381213651', name: 'Thenmozhi A', category: 'Photo Category', dish: 'Traditional Festive Sweet/Snack', district: 'Coimbatore' },
-      { token: 'REFP05', phone: '8190011211', name: 'R.Arshit', category: 'Photo Category', dish: 'Traditional Festive Sweet/Snack', district: 'Madurai' },
-      { token: 'REFP06', phone: '8610204175', name: 'Gowsalya.G', category: 'Photo Category', dish: 'Traditional Festive Sweet/Snack', district: 'Madurai' },
-      { token: 'REFP07', phone: '9150174155', name: 'S. Sakthikumar', category: 'Photo Category', dish: 'Motichoor Ladoo', district: 'Thanjavur' },
-      { token: 'REFP08', phone: '7708281728', name: 'vidhya rangaraj', category: 'Photo Category', dish: 'Traditional Festive Sweet/Snack', district: 'Madurai' },
-      { token: 'REFR01', phone: '8870600288', name: 'Vanitha Jayaseelan', category: 'Reel Category', dish: 'Bhakarwadi', district: 'Thanjavur' },
-      { token: 'REFR02', phone: '7339548005', name: 'S.Nithyalakshmi', category: 'Reel Category', dish: 'Arcot Makkan Peda', district: 'Thanjavur' },
-      { token: 'REFR027', phone: '9491586249', name: 'praharika', category: 'Reel Category', dish: 'sweet', district: 'Madurai' },
-      { token: 'REFR03', phone: '7539990521', name: 'Manjula Kumar', category: 'Reel Category', dish: 'Traditional Festive Sweet/Snack', district: 'Coimbatore' },
-      { token: 'REFR04', phone: '7904118486', name: 'Karthiga lakshmi', category: 'Reel Category', dish: 'Suyyam', district: 'Madurai' },
-      { token: 'REFR05', phone: '9566695077', name: 'Anish Fatima', category: 'Reel Category', dish: 'Traditional Festive Sweet/Snack', district: 'Madurai' },
-      { token: 'REFR06', phone: '8680888809', name: 'S. Fatima Sultana', category: 'Reel Category', dish: 'Traditional Festive Sweet/Snack', district: 'Madurai' },
-      { token: 'REFR07', phone: '9789253931', name: 'kavitha mohan', category: 'Reel Category', dish: 'Banana Blossom Bajjji Banana Blossom Paniyaram', district: 'Madurai' },
-      { token: 'REFR08', phone: '9443501721', name: 'Subramanian Balakrishnan', category: 'Reel Category', dish: 'BUTTER MYSORE PA', district: 'Madurai' },
-      { token: 'REFR09', phone: '9940221736', name: 'C.PragnaDeviRupani', category: 'Reel Category', dish: 'FAFDA/ICE Halwa', district: 'Madurai' },
-      { token: 'REFR10', phone: '6374046132', name: 'Bhuvaneswari A', category: 'Reel Category', dish: 'Traditional Festive Sweet/Snack', district: 'Coimbatore' },
-      { token: 'REFR11', phone: '9949882108', name: 'K SHANTHI', category: 'Reel Category', dish: 'MUESLI KAMBU LADDU', district: 'Madurai' },
-      { token: 'REFR12', phone: '8148490420', name: 'BALKIS BANU.B', category: 'Reel Category', dish: 'VALAI ELAI HALWA', district: 'Ramanathapuram' },
-      { token: 'REFR13', phone: '9390145808', name: 'K.VIGNESWARI', category: 'Reel Category', dish: 'SVS பாரம்பரிய வீட்டு மிக்சர்', district: 'Kanyakumari' },
-      { token: 'REFR14', phone: '9080235959', name: 'Subash M', category: 'Reel Category', dish: 'Thirupagam Creme Brulee', district: 'Madurai' },
-      { token: 'REFR15', phone: '9488301618', name: 'Saraswathi R', category: 'Reel Category', dish: 'Mysore Pak', district: 'Tenkasi' },
-      { token: 'REFR16', phone: '9384900169', name: 'D.Vinotha', category: 'Reel Category', dish: 'Traditional Festive Sweet/Snack', district: 'Madurai' },
-      { token: 'REFR17', phone: '9043133676', name: 'Gayathri', category: 'Reel Category', dish: 'Thirupagam', district: 'Madurai' },
-      { token: 'REFR18', phone: '8675320260', name: 'Syed ali fathima', category: 'Reel Category', dish: 'ரத்தசாலி அரிசி பால் பணியாரம்', district: 'Madurai' },
-      { token: 'REFR19', phone: '9750787682', name: 'Benazir begam R', category: 'Reel Category', dish: 'SVS samba wheat rava kheer', district: 'Madurai' },
-      { token: 'REFR20', phone: '7010580328', name: 'CHEN SILVIA MARY S', category: 'Reel Category', dish: 'Green Gram Susiyam', district: 'Virudhunagar' },
-      { token: 'REFR21', phone: '7826944005', name: 'Asha Jerold', category: 'Reel Category', dish: 'Traditional Festive Sweet/Snack', district: 'Madurai' },
-      { token: 'REFR22', phone: '9843732368', name: 'Vimala V', category: 'Reel Category', dish: 'Traditional Festive Sweet/Snack', district: 'Madurai' },
-      { token: 'REFR23', phone: '9600820826', name: 'Vijitha Sathish Kumar', category: 'Reel Category', dish: 'Ketti urundai', district: 'Thanjavur' },
-      { token: 'REFR24', phone: '9944835712', name: 'Nasreen banu', category: 'Reel Category', dish: 'Thothal', district: 'Ramanathapuram' },
-      { token: 'REFR25', phone: '9092826088', name: 'S.Prema', category: 'Reel Category', dish: 'pinnal sweet', district: 'Tirunelveli' },
-      { token: 'REFR26', phone: '6381748208', name: 'C. Sharmila devi', category: 'Reel Category', dish: 'Traditional Festive Sweet/Snack', district: 'Madurai' },
-      { token: 'REFR28', phone: '9123580930', name: 'Aruna K', category: 'Reel Category', dish: 'Vellai Poosanikai Halwa or  Kasi Halwa', district: 'Chennai' },
-      { token: 'REFR29', phone: '8610085611', name: 'Divyapriyadharshini L', category: 'Reel Category', dish: 'Manoharam', district: 'Madurai' },
-      { token: 'REFR30', phone: '9677904016', name: 'Elaveny Mohanraj v', category: 'Reel Category', dish: 'Traditional Festive Sweet/Snack', district: 'Chennai' },
-      { token: 'REFR31', phone: '7448548172', name: 'Saravanan. V', category: 'Reel Category', dish: 'Traditional Festive Sweet/Snack', district: 'Tiruchirappalli' },
-      { token: 'REFR32', phone: '9894461721', name: 'M.vasanthakokila', category: 'Reel Category', dish: 'Traditional Festive Sweet/Snack', district: 'Sivaganga' },
-      { token: 'REFR33', phone: '9940998918', name: 'Elakkiya m', category: 'Reel Category', dish: 'Gulabjamun', district: 'Madurai' },
-    ];
-
-    for (const item of staticRoster) {
-      const regId = `CC-DIWALI-${item.token}`;
-      const email = `${item.token.toLowerCase()}@diwali.chithiraicreations.in`;
-      await query(`
-        INSERT INTO diwali_registrations (
-          registration_id, token, name, age, gender, state, district,
-          phone, email, instagram_profile, sweet_name, category, status, verified_by
-        ) VALUES (
-          $1, $2, $3, $4, 'Female', 'Tamil Nadu', $5,
-          $6, $7, $8, $9, $10, 'VERIFIED', 'Super Admin'
-        )
-      `, [
-        regId, item.token, item.name, 32, item.district,
-        item.phone, email, `@${item.name.toLowerCase().replace(/[^a-z0-9]/g, '_')}`, item.dish, item.category
-      ]);
-    }
-    console.log(`🎉 Successfully seeded ${staticRoster.length} contestants into diwali_registrations!`);
-  }
-
-  console.log('✅ diwali_registrations, inquiries, payment_files & admins database ready.');
+  console.log('✅ PostgreSQL admins, welcome2027_registrations, inquiries & payment_files ready.');
 }
 
-module.exports = { pool, initPostgres };
+let initPromise = null;
+function ensurePostgresReady() {
+  if (!initPromise) {
+    initPromise = initPostgres().catch((err) => {
+      initPromise = null;
+      throw err;
+    });
+  }
+  return initPromise;
+}
+
+module.exports = { pool, initPostgres, ensurePostgresReady };
