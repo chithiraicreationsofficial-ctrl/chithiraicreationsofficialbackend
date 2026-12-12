@@ -20,9 +20,9 @@ const transporter = nodemailer.createTransport({
   pool: true,
   maxConnections: 3,
   maxMessages: 100,
-  connectionTimeout: 10000,
-  greetingTimeout: 10000,
-  socketTimeout: 15000,
+  connectionTimeout: 6000,
+  greetingTimeout: 6000,
+  socketTimeout: 10000,
 });
 
 // ---------------------------------------
@@ -1545,7 +1545,12 @@ const sendWelcome2027BookingEmail = async (booking, qrDataUrl) => {
       attachments,
     };
 
-    const info = await transporter.sendMail(mailOptions);
+    const info = await Promise.race([
+      transporter.sendMail(mailOptions),
+      new Promise((_, reject) =>
+        setTimeout(() => reject(new Error("SMTP timeout after 12 seconds")), 12000)
+      ),
+    ]);
     console.log(`✅ Welcome 2027 QR email sent to ${booking.email} [${booking.booking_id}]: ${info.messageId}`);
     return { success: true, messageId: info.messageId };
   } catch (err) {

@@ -5,10 +5,13 @@ const fs = require('fs');
 const path = require('path');
 const multer = require('multer');
 const jwt = require('jsonwebtoken');
+const mongoose = require('mongoose');
 const QRCode = require('qrcode');
 const { pool } = require('../config/postgres');
 const PaymentFile = require('../models/PaymentFile');
 const { sendWelcome2027BookingEmail } = require('../services/emailService');
+
+const isMongoReady = () => mongoose.connection && mongoose.connection.readyState === 1;
 
 const isServerless = !!(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
 const uploadDir = isServerless
@@ -76,13 +79,15 @@ async function persistPaymentScreenshot(file) {
        SET data = EXCLUDED.data, mime_type = EXCLUDED.mime_type`,
       [file.filename, file.mimetype || 'image/jpeg', fileBuffer, file.size || fileBuffer.length]
     );
-    try {
-      await PaymentFile.findOneAndUpdate(
-        { filename: file.filename },
-        { filename: file.filename, mimeType: file.mimetype || 'image/jpeg', data: fileBuffer, size: file.size || fileBuffer.length },
-        { upsert: true }
-      );
-    } catch (_) {}
+    if (isMongoReady()) {
+      try {
+        await PaymentFile.findOneAndUpdate(
+          { filename: file.filename },
+          { filename: file.filename, mimeType: file.mimetype || 'image/jpeg', data: fileBuffer, size: file.size || fileBuffer.length },
+          { upsert: true }
+        );
+      } catch (_) {}
+    }
   } catch (err) {
     console.error('Failed to persist Welcome 2027 UPI screenshot to DB:', err.message);
   }
@@ -320,6 +325,22 @@ async function ensureEncryptedQR(row) {
     [encryptedToken, qrPayload, qrCode, row.booking_id]
   );
   return { ...row, encrypted_token: encryptedToken, qr_payload: qrPayload, qr_code: qrCode };
+}
+
+async function dispatchBookingEmailWithStatus(bookingRecord, qrCode) {
+  const emailResult = await sendWelcome2027BookingEmail(bookingRecord, qrCode);
+  if (emailResult.success) {
+    await pool.query(
+      "UPDATE welcome2027_registrations SET email_sent = TRUE, email_sent_at = NOW(), email_error = '', updated_at = NOW() WHERE booking_id = $1",
+      [bookingRecord.booking_id]
+    );
+  } else {
+    await pool.query(
+      'UPDATE welcome2027_registrations SET email_sent = FALSE, email_error = $1, updated_at = NOW() WHERE booking_id = $2',
+      [emailResult.error || 'Failed to send email', bookingRecord.booking_id]
+    );
+  }
+  return emailResult;
 }
 
 // --------------------------------------------------
@@ -630,21 +651,29 @@ router.post('/registrations', verifyAnyAdmin, handleOptionalUpload, async (req, 
     } catch (_) {}
 
     let emailResult = { success: false, skipped: true };
+    let emailPending = false;
     if (shouldSendEmail && cleanEmail) {
-      emailResult = await sendWelcome2027BookingEmail(savedRecord, qrCode);
-      if (emailResult.success) {
-        await pool.query(
-          "UPDATE welcome2027_registrations SET email_sent = TRUE, email_sent_at = NOW(), email_error = '', updated_at = NOW() WHERE booking_id = $1",
-          [bookingId]
-        );
+      const dispatchPromise = dispatchBookingEmailWithStatus(savedRecord, qrCode).catch((err) => ({
+        success: false,
+        error: err?.message || 'Failed to send email',
+      }));
+
+      // Wait up to 7s for fast SMTP delivery; never stall booking creation past Axios timeout
+      const raced = await Promise.race([
+        dispatchPromise,
+        new Promise((resolve) => setTimeout(() => resolve({ pending: true }), 7000)),
+      ]);
+
+      if (raced && raced.pending) {
+        emailPending = true;
+        emailResult = { success: false, pending: true };
       } else {
-        await pool.query(
-          'UPDATE welcome2027_registrations SET email_sent = FALSE, email_error = $1, updated_at = NOW() WHERE booking_id = $2',
-          [emailResult.error || 'Failed to send email', bookingId]
-        );
+        emailResult = raced;
+        const refreshed = await pool.query('SELECT * FROM welcome2027_registrations WHERE booking_id = $1 LIMIT 1', [bookingId]);
+        if (refreshed.rows.length > 0) {
+          savedRecord = formatBookingRecord(refreshed.rows[0]);
+        }
       }
-      const refreshed = await pool.query('SELECT * FROM welcome2027_registrations WHERE booking_id = $1 LIMIT 1', [bookingId]);
-      savedRecord = formatBookingRecord(refreshed.rows[0]);
     }
 
     res.status(201).json({
@@ -652,12 +681,15 @@ router.post('/registrations', verifyAnyAdmin, handleOptionalUpload, async (req, 
       message:
         emailResult.success
           ? `Booking ${bookingId} created & QR pass emailed to ${cleanEmail}!`
+          : emailPending
+          ? `Booking ${bookingId} created! QR email is being sent to ${cleanEmail} in background.`
           : shouldSendEmail && cleanEmail
           ? `Booking ${bookingId} saved with encrypted QR, but email failed: ${emailResult.error}`
           : `Booking ${bookingId} created cleanly with encrypted QR code!`,
       data: {
         booking: savedRecord,
         emailResult,
+        emailPending,
       },
     });
   } catch (err) {
