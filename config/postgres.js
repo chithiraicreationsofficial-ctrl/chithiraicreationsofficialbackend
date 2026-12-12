@@ -2,7 +2,7 @@ const { Pool } = require('pg');
 const path = require('path');
 const fs = require('fs');
 const bcrypt = require('bcryptjs');
-require('dotenv').config();
+require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
 
 // Ensure data folder exists for local sqlite fallback
 let dataDir = path.join(__dirname, '..', 'data');
@@ -40,20 +40,18 @@ const pgPool = new Pool(
         ssl: { rejectUnauthorized: false },
         max: 10,
         idleTimeoutMillis: 30000,
-        connectionTimeoutMillis: 6000,
+        connectionTimeoutMillis: 10000,
       }
     : {
-        host: process.env.PG_HOST || 'pg-1f2f3255-chithiraicreationsofficial.b.aivencloud.com',
-        port: Number(process.env.PG_PORT) || 10254,
-        database: process.env.PG_DATABASE || 'defaultdb',
-        user: process.env.PG_USER || 'avnadmin',
+        host: process.env.PG_HOST || 'localhost',
+        port: Number(process.env.PG_PORT) || 5432,
+        database: process.env.PG_DATABASE || 'neondb',
+        user: process.env.PG_USER || 'neondb_owner',
         password: process.env.PG_PASSWORD,
-        ssl: {
-          rejectUnauthorized: false,
-        },
+        ssl: process.env.PG_SSL === 'false' ? false : { rejectUnauthorized: false },
         max: 10,
         idleTimeoutMillis: 30000,
-        connectionTimeoutMillis: 6000,
+        connectionTimeoutMillis: 10000,
       }
 );
 
@@ -169,7 +167,7 @@ async function initPostgres() {
     const client = await pgPool.connect();
     client.release();
     connectedPg = true;
-    console.log('✅ Connected to Aiven PostgreSQL database successfully!');
+    console.log('✅ Connected to PostgreSQL database successfully!');
   } catch (err) {
     console.warn('⚡ PostgreSQL unreachable. Switching Diwali Contest to local persistent SQLite:', err.message);
     useSqlite = true;

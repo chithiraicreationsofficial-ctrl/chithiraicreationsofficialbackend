@@ -2,7 +2,7 @@ const { Pool } = require('pg');
 const path = require('path');
 const fs = require('fs');
 const bcrypt = require('bcryptjs');
-require('dotenv').config();
+require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
 
 // Ensure data folder exists for local sqlite fallback
 let dataDir = path.join(__dirname, '..', 'data');
@@ -32,18 +32,29 @@ try {
   console.warn('⚠️ node:sqlite not available, using pure memory/PG:', err.message);
 }
 
-// PostgreSQL connection pool
-const pgPool = new Pool({
-  host: process.env.PG_HOST || 'pg-1f2f3255-chithiraicreationsofficial.b.aivencloud.com',
-  port: Number(process.env.PG_PORT) || 10254,
-  database: process.env.PG_DATABASE || 'defaultdb',
-  user: process.env.PG_USER || 'avnadmin',
-  password: process.env.PG_PASSWORD,
-  ssl: { rejectUnauthorized: false },
-  max: 10,
-  idleTimeoutMillis: 30000,
-  connectionTimeoutMillis: 5000,
-});
+// PostgreSQL connection pool (supports DATABASE_URL / PG_URI for Neon & cloud PG)
+const eventConnectionString = process.env.DATABASE_URL || process.env.PG_URI;
+const pgPool = new Pool(
+  eventConnectionString
+    ? {
+        connectionString: eventConnectionString,
+        ssl: { rejectUnauthorized: false },
+        max: 10,
+        idleTimeoutMillis: 30000,
+        connectionTimeoutMillis: 10000,
+      }
+    : {
+        host: process.env.PG_HOST || 'localhost',
+        port: Number(process.env.PG_PORT) || 5432,
+        database: process.env.PG_DATABASE || 'neondb',
+        user: process.env.PG_USER || 'neondb_owner',
+        password: process.env.PG_PASSWORD,
+        ssl: process.env.PG_SSL === 'false' ? false : { rejectUnauthorized: false },
+        max: 10,
+        idleTimeoutMillis: 30000,
+        connectionTimeoutMillis: 10000,
+      }
+);
 
 pgPool.on('error', (err) => {
   console.error('Event Mgmt PG Pool Error:', err.message);
@@ -761,8 +772,20 @@ async function seedEventUsersAndData() {
   console.log('🎉 Seeding completed! 1 Super Admin, 10 Partners, and Showcase Event "Digital Diwali Festival 2026" ready.');
 }
 
+let eventInitPromise = null;
+function ensureEventDbReady() {
+  if (!eventInitPromise) {
+    eventInitPromise = initEventManagementDb().catch((err) => {
+      eventInitPromise = null;
+      throw err;
+    });
+  }
+  return eventInitPromise;
+}
+
 module.exports = {
   query,
   initEventManagementDb,
+  ensureEventDbReady,
   pgPool
 };

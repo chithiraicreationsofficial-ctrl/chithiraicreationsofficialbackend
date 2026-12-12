@@ -3,10 +3,10 @@ const cors = require('cors');
 const helmet = require('helmet');
 const path = require('path');
 const fs = require('fs');
-require('dotenv').config();
+require('dotenv').config({ path: path.join(__dirname, '.env') });
 
 const { ensurePostgresReady } = require('./config/postgres');
-const { initEventManagementDb } = require('./config/eventManagementDb');
+const { ensureEventDbReady } = require('./config/eventManagementDb');
 
 // Route imports
 const authRoutes = require('./routes/auth');
@@ -23,7 +23,7 @@ const app = express();
 
 // Initialize PostgreSQL Database Connections (MongoDB disabled; PostgreSQL only)
 ensurePostgresReady().catch(e => console.error('PostgreSQL init error:', e.message));
-initEventManagementDb().catch(e => console.error('Event Management DB init error:', e.message));
+ensureEventDbReady().catch(e => console.error('Event Management DB init error:', e.message));
 
 // Security Headers
 app.use(helmet({
@@ -65,6 +65,9 @@ app.use('/api', async (req, res, next) => {
   });
   try {
     await ensurePostgresReady();
+    if (req.originalUrl && req.originalUrl.startsWith('/api/event-mgmt')) {
+      await ensureEventDbReady();
+    }
   } catch (err) {
     console.error('PostgreSQL readiness error:', err.message);
   }
