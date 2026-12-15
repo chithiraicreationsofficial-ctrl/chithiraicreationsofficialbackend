@@ -32,15 +32,17 @@ try {
   console.warn('⚠️ node:sqlite not available for Diwali database:', err.message);
 }
 
+const isServerlessRuntime = !!(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
 const connectionString = process.env.DATABASE_URL || process.env.PG_URI;
 const pgPool = new Pool(
   connectionString
     ? {
         connectionString,
         ssl: { rejectUnauthorized: false },
-        max: 10,
-        idleTimeoutMillis: 30000,
-        connectionTimeoutMillis: 10000,
+        max: isServerlessRuntime ? 3 : 10,
+        idleTimeoutMillis: isServerlessRuntime ? 5000 : 30000,
+        connectionTimeoutMillis: 12000,
+        keepAlive: true,
       }
     : {
         host: process.env.PG_HOST || 'localhost',
@@ -49,9 +51,10 @@ const pgPool = new Pool(
         user: process.env.PG_USER || 'neondb_owner',
         password: process.env.PG_PASSWORD,
         ssl: process.env.PG_SSL === 'false' ? false : { rejectUnauthorized: false },
-        max: 10,
-        idleTimeoutMillis: 30000,
-        connectionTimeoutMillis: 10000,
+        max: isServerlessRuntime ? 3 : 10,
+        idleTimeoutMillis: isServerlessRuntime ? 5000 : 30000,
+        connectionTimeoutMillis: 12000,
+        keepAlive: true,
       }
 );
 
@@ -59,8 +62,24 @@ pgPool.on('error', (err) => {
   console.warn('PostgreSQL pool idle error:', err.message);
 });
 
+const isTransientPgError = (err) => {
+  const msg = String(err?.message || '').toLowerCase();
+  const code = String(err?.code || '');
+  return (
+    msg.includes('connection terminated') ||
+    msg.includes('connection reset') ||
+    msg.includes('client has encountered a connection error') ||
+    msg.includes('timeout') ||
+    code === 'ECONNRESET' ||
+    code === 'EPIPE' ||
+    code === 'ETIMEDOUT' ||
+    code === '57P01'
+  );
+};
+
 /**
- * Universal query runner: tries PostgreSQL first, seamlessly falls back to persistent SQLite
+ * Universal query runner: tries PostgreSQL first (with 1 automatic retry for frozen/cold sockets),
+ * and falls back to local persistent SQLite in offline local development only.
  */
 async function query(sqlText, params = []) {
   if (!useSqlite) {
@@ -68,11 +87,30 @@ async function query(sqlText, params = []) {
       const res = await pgPool.query(sqlText, params);
       return res;
     } catch (pgErr) {
-      if (
-        pgErr.code === 'ENOTFOUND' ||
-        pgErr.message.includes('getaddrinfo') ||
-        pgErr.message.includes('ECONNREFUSED') ||
-        pgErr.message.includes('timeout')
+      if (isTransientPgError(pgErr)) {
+        await new Promise((r) => setTimeout(r, 150));
+        try {
+          const retryRes = await pgPool.query(sqlText, params);
+          return retryRes;
+        } catch (retryErr) {
+          if (isServerlessRuntime) {
+            throw retryErr;
+          }
+          if (
+            retryErr.code === 'ENOTFOUND' ||
+            retryErr.message.includes('getaddrinfo') ||
+            retryErr.message.includes('ECONNREFUSED')
+          ) {
+            useSqlite = true;
+          } else {
+            throw retryErr;
+          }
+        }
+      } else if (
+        !isServerlessRuntime &&
+        (pgErr.code === 'ENOTFOUND' ||
+          pgErr.message.includes('getaddrinfo') ||
+          pgErr.message.includes('ECONNREFUSED'))
       ) {
         useSqlite = true;
       } else {
