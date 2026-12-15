@@ -56,9 +56,14 @@ app.use(cors({
   allowedHeaders: ["Content-Type", "Authorization", "X-Requested-With", "X-Role", "x-role", "*"]
 }));
 
+// Disable ETag on API JSON responses to avoid stale 304 cache hits
+app.set('etag', false);
+
 // Global API Request Logger & ensure PostgreSQL schema is ready on serverless cold start
 app.use('/api', async (req, res, next) => {
   const start = Date.now();
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.setHeader('Pragma', 'no-cache');
   res.on('finish', () => {
     const duration = Date.now() - start;
     console.log(`[API] ${req.method} ${req.originalUrl} - ${res.statusCode} (${duration}ms)`);

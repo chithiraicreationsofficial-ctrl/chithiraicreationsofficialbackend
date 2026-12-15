@@ -4,6 +4,23 @@ const { pool } = require("../config/postgres");
 
 const normalizeLast10 = (val) => String(val || "").replace(/\D/g, "").slice(-10);
 
+// Convert YYYY-MM-DD in IST (+05:30) to UTC SQL timestamp string ('YYYY-MM-DD HH:MM:SS')
+const istDateToUtcTimestamp = (dateStr, endOfDay = false) => {
+  if (!dateStr) return null;
+  const iso = `${dateStr}T${endOfDay ? "23:59:59.999" : "00:00:00.000"}+05:30`;
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) {
+    return `${dateStr} ${endOfDay ? "23:59:59" : "00:00:00"}`;
+  }
+  return d.toISOString().slice(0, 19).replace("T", " ");
+};
+
+const getIstTodayStartUtc = () => {
+  const istNow = new Date(Date.now() + 5.5 * 60 * 60 * 1000);
+  const istDateStr = istNow.toISOString().slice(0, 10);
+  return istDateToUtcTimestamp(istDateStr, false);
+};
+
 // Clean phone helper: removes spaces, dashes, parentheses, plus signs
 const cleanPhone = (phone) => {
   if (!phone) return "";
@@ -39,13 +56,13 @@ router.get("/", async (req, res) => {
 
     if (startDate) {
       whereClauses.push(`created_at >= $${paramIndex}::timestamp`);
-      params.push(`${startDate} 00:00:00`);
+      params.push(istDateToUtcTimestamp(startDate, false));
       paramIndex++;
     }
 
     if (endDate) {
       whereClauses.push(`created_at <= $${paramIndex}::timestamp`);
-      params.push(`${endDate} 23:59:59`);
+      params.push(istDateToUtcTimestamp(endDate, true));
       paramIndex++;
     }
 
@@ -130,14 +147,17 @@ router.get("/stats", async (req, res) => {
 
     if (startDate) {
       dateFilter += ` AND created_at >= $${paramIdx}::timestamp`;
-      params.push(`${startDate} 00:00:00`);
+      params.push(istDateToUtcTimestamp(startDate, false));
       paramIdx++;
     }
     if (endDate) {
       dateFilter += ` AND created_at <= $${paramIdx}::timestamp`;
-      params.push(`${endDate} 23:59:59`);
+      params.push(istDateToUtcTimestamp(endDate, true));
       paramIdx++;
     }
+
+    const todayStartIdx = paramIdx;
+    params.push(getIstTodayStartUtc());
 
     const statsQuery = `
       SELECT 
@@ -147,7 +167,7 @@ router.get("/stats", async (req, res) => {
         COUNT(*) FILTER (WHERE status = 'PROCESS')::int as total_process,
         COUNT(*) FILTER (WHERE status = 'REGISTERED')::int as total_registered,
         COUNT(*) FILTER (WHERE status = 'COMPLETED')::int as total_completed,
-        COUNT(*) FILTER (WHERE created_at >= CURRENT_DATE)::int as today_inquiries
+        COUNT(*) FILTER (WHERE created_at >= $${todayStartIdx}::timestamp)::int as today_inquiries
       FROM inquiries
       WHERE 1=1 ${dateFilter}
     `;

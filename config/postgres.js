@@ -200,15 +200,30 @@ const pool = {
  * Initialize PostgreSQL tables or fallback SQLite tables & seed
  */
 async function initPostgres() {
-  let connectedPg = false;
   try {
     const client = await pgPool.connect();
     client.release();
-    connectedPg = true;
     console.log('✅ Connected to PostgreSQL database successfully!');
-  } catch (err) {
-    console.warn('⚡ PostgreSQL unreachable. Switching Diwali Contest to local persistent SQLite:', err.message);
-    useSqlite = true;
+  } catch (firstErr) {
+    if (isTransientPgError(firstErr)) {
+      await new Promise((r) => setTimeout(r, 400));
+      try {
+        const retryClient = await pgPool.connect();
+        retryClient.release();
+        console.log('✅ Connected to PostgreSQL database on retry!');
+      } catch (retryErr) {
+        if (isServerlessRuntime) {
+          throw retryErr;
+        }
+        console.warn('⚡ PostgreSQL unreachable. Switching to local persistent SQLite:', retryErr.message);
+        useSqlite = true;
+      }
+    } else if (!isServerlessRuntime) {
+      console.warn('⚡ PostgreSQL unreachable. Switching to local persistent SQLite:', firstErr.message);
+      useSqlite = true;
+    } else {
+      throw firstErr;
+    }
   }
 
   // 1. diwali_registrations table
