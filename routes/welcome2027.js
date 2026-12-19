@@ -433,22 +433,47 @@ router.get('/registrations', verifyAnyAdmin, async (req, res) => {
       conditions.push(`created_at <= $${params.length}`);
     }
 
+    const summaryOnly = req.query.summaryOnly === '1' || req.query.summaryOnly === 'true';
+    const listColumns = summaryOnly
+      ? 'id, booking_id, name, email, phone, guest_type, adult_count, kids_count, total_headcount, pricing_tier, unit_price, base_amount, discount_percent, discount_amount, taxable_amount, gst_percent, gst_amount, total_amount, payment_method, payment_status, entry_status, adults_entered, kids_entered, entry_logs, email_sent, email_error, created_by, created_at'
+      : '*';
+
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-    const recordsRes = await pool.query(
-      `SELECT * FROM welcome2027_registrations ${whereClause} ORDER BY id DESC`,
-      params
-    );
 
-    const allRes = await pool.query('SELECT * FROM welcome2027_registrations ORDER BY id DESC');
-
-    // Backfill encrypted QR transparently for pre-existing records cleanly
-    const filteredRows = [];
-    for (const r of recordsRes.rows || []) {
-      const upgraded = await ensureEncryptedQR(r);
-      filteredRows.push(formatBookingRecord(upgraded));
+    // Avoid duplicate full-table scans & redundant qr_code base64 transfer
+    let recordsRes;
+    let allSummaryRows;
+    if (!whereClause) {
+      recordsRes = await pool.query(
+        `SELECT ${listColumns} FROM welcome2027_registrations ORDER BY id DESC`,
+        params
+      );
+      allSummaryRows = recordsRes.rows || [];
+    } else {
+      const [recRes, sumRes] = await Promise.all([
+        pool.query(`SELECT ${listColumns} FROM welcome2027_registrations ${whereClause} ORDER BY id DESC`, params),
+        pool.query(
+          `SELECT adult_count, kids_count, total_headcount, adults_entered, kids_entered,
+                  base_amount, discount_amount, gst_amount, total_amount,
+                  payment_status, entry_status, email_sent, entry_logs
+           FROM welcome2027_registrations`
+        ),
+      ]);
+      recordsRes = recRes;
+      allSummaryRows = sumRes.rows || [];
     }
 
-    const allFormatted = (allRes.rows || []).map(formatBookingRecord);
+    const rawRows = recordsRes.rows || [];
+    const filteredRows = summaryOnly
+      ? rawRows.map(formatBookingRecord)
+      : await Promise.all(
+          rawRows.map(async (r) => {
+            const upgraded = await ensureEncryptedQR(r);
+            return formatBookingRecord(upgraded);
+          })
+        );
+
+    const allFormatted = allSummaryRows.map(formatBookingRecord);
 
     const summarize = (list) => {
       const recentEntryWaves = [];

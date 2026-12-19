@@ -21,9 +21,8 @@ const welcome2027Routes = require('./routes/welcome2027');
 
 const app = express();
 
-// Initialize PostgreSQL Database Connections (MongoDB disabled; PostgreSQL only)
+// Initialize primary PostgreSQL connection lazily on cold start (Event Management initializes only when /api/event-mgmt is called)
 ensurePostgresReady().catch(e => console.error('PostgreSQL init error:', e.message));
-ensureEventDbReady().catch(e => console.error('Event Management DB init error:', e.message));
 
 // Security Headers
 app.use(helmet({

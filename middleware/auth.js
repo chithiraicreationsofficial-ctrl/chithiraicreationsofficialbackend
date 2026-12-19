@@ -78,6 +78,23 @@ const User = require("../models/User");
 const { pool } = require("../config/postgres");
 
 const ADMIN_JWT_SECRET = process.env.ADMIN_JWT_SECRET || "your_admin_jwt_secret_key_here";
+const ADMIN_AUTH_CACHE_TTL_MS = 60 * 1000;
+const adminAuthCache = new Map();
+
+const getCachedAdmin = (key) => {
+  const entry = adminAuthCache.get(key);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    adminAuthCache.delete(key);
+    return null;
+  }
+  return entry.admin;
+};
+
+const setCachedAdmin = (key, admin) => {
+  if (adminAuthCache.size > 200) adminAuthCache.clear();
+  adminAuthCache.set(key, { admin, expiresAt: Date.now() + ADMIN_AUTH_CACHE_TTL_MS });
+};
 
 const auth = async (req, res, next) => {
   try {
@@ -181,8 +198,14 @@ const adminAuth = async (req, res, next) => {
       return next();
     }
 
-    // 1. Check PostgreSQL first (Instant & High Reliability)
+    // 1. Check PostgreSQL (with 60s in-memory cache to avoid redundant DB round-trips per click)
     if (decoded.adminId && decoded.adminId.toString().startsWith("pg_")) {
+      const cacheKey = String(decoded.adminId);
+      const cached = getCachedAdmin(cacheKey);
+      if (cached) {
+        req.admin = { ...decoded, ...cached };
+        return next();
+      }
       const pgId = Number(decoded.adminId.replace("pg_", ""));
       try {
         const pgRes = await pool.query(
@@ -190,32 +213,40 @@ const adminAuth = async (req, res, next) => {
           [pgId]
         );
         if (pgRes.rows.length > 0) {
-          req.admin = {
-            ...decoded,
+          const resolved = {
             adminId: `pg_${pgRes.rows[0].id}`,
             email: pgRes.rows[0].email,
             name: pgRes.rows[0].name,
             role: pgRes.rows[0].role,
           };
+          setCachedAdmin(cacheKey, resolved);
+          req.admin = { ...decoded, ...resolved };
           return next();
         }
       } catch (pgErr) {}
     }
 
     if (decoded.email) {
+      const emailKey = `email:${decoded.email.toLowerCase()}`;
+      const cached = getCachedAdmin(emailKey);
+      if (cached) {
+        req.admin = { ...decoded, ...cached };
+        return next();
+      }
       try {
         const pgRes = await pool.query(
           "SELECT id, name, email, role FROM admins WHERE LOWER(email) = LOWER($1) AND is_active = true",
           [decoded.email]
         );
         if (pgRes.rows.length > 0) {
-          req.admin = {
-            ...decoded,
+          const resolved = {
             adminId: `pg_${pgRes.rows[0].id}`,
             email: pgRes.rows[0].email,
             name: pgRes.rows[0].name,
             role: pgRes.rows[0].role,
           };
+          setCachedAdmin(emailKey, resolved);
+          req.admin = { ...decoded, ...resolved };
           return next();
         }
       } catch (pgErr) {}

@@ -77,46 +77,44 @@ router.get("/", async (req, res) => {
       ${orderSql}
     `;
 
-    const result = await pool.query(query, params);
-    let inquiries = result.rows || [];
-
-    // Enrich inquiries with matching Welcome 2027 (New Year) bookings cleanly
-    if (inquiries.length > 0) {
-      try {
-        const regResult = await pool.query(
+    // Fetch inquiries and Welcome 2027 bookings in parallel (halves Neon round-trip latency)
+    const [result, regResult] = await Promise.all([
+      pool.query(query, params),
+      pool
+        .query(
           `SELECT booking_id, name, phone, adult_count, kids_count, total_headcount, total_amount, payment_status, entry_status
            FROM welcome2027_registrations`
-        );
+        )
+        .catch((lookupErr) => {
+          console.warn("Welcome 2027 booking lookup skipped:", lookupErr.message);
+          return { rows: [] };
+        }),
+    ]);
 
-        const regByExact = {};
-        const regByLast10 = {};
-        (regResult.rows || []).forEach((reg) => {
-          if (reg.phone) {
-            regByExact[reg.phone] = reg;
-            const last10 = normalizeLast10(reg.phone);
-            if (last10) regByLast10[last10] = reg;
-          }
-        });
+    let inquiries = result.rows || [];
 
-        inquiries = inquiries.map((inq) => {
-          const match =
-            regByExact[inq.phone] ||
-            regByLast10[normalizeLast10(inq.phone)] ||
-            null;
-          return {
-            ...inq,
-            welcome2027Registration: match,
-            isRegisteredUser: !!match || inq.status === "REGISTERED",
-          };
-        });
-      } catch (lookupErr) {
-        console.warn("Welcome 2027 booking lookup skipped:", lookupErr.message);
-        inquiries = inquiries.map((inq) => ({
+    if (inquiries.length > 0) {
+      const regByExact = {};
+      const regByLast10 = {};
+      (regResult.rows || []).forEach((reg) => {
+        if (reg.phone) {
+          regByExact[reg.phone] = reg;
+          const last10 = normalizeLast10(reg.phone);
+          if (last10) regByLast10[last10] = reg;
+        }
+      });
+
+      inquiries = inquiries.map((inq) => {
+        const match =
+          regByExact[inq.phone] ||
+          regByLast10[normalizeLast10(inq.phone)] ||
+          null;
+        return {
           ...inq,
-          welcome2027Registration: null,
-          isRegisteredUser: inq.status === "REGISTERED",
-        }));
-      }
+          welcome2027Registration: match,
+          isRegisteredUser: !!match || inq.status === "REGISTERED",
+        };
+      });
     }
 
     return res.json({

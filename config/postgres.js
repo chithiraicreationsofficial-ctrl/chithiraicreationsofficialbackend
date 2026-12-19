@@ -200,29 +200,55 @@ const pool = {
  * Initialize PostgreSQL tables or fallback SQLite tables & seed
  */
 async function initPostgres() {
-  try {
-    const client = await pgPool.connect();
-    client.release();
-    console.log('✅ Connected to PostgreSQL database successfully!');
-  } catch (firstErr) {
-    if (isTransientPgError(firstErr)) {
-      await new Promise((r) => setTimeout(r, 400));
-      try {
-        const retryClient = await pgPool.connect();
-        retryClient.release();
-        console.log('✅ Connected to PostgreSQL database on retry!');
-      } catch (retryErr) {
-        if (isServerlessRuntime) {
-          throw retryErr;
-        }
-        console.warn('⚡ PostgreSQL unreachable. Switching to local persistent SQLite:', retryErr.message);
-        useSqlite = true;
+  // Fast-path check (1 single round-trip instead of 18+ sequential DDL/seed queries on Vercel cold starts)
+  if (!useSqlite) {
+    try {
+      const fastCheck = await query(
+        "SELECT (SELECT COUNT(*) FROM admins) AS admin_cnt, (SELECT COUNT(*) FROM welcome2027_registrations) AS w27_cnt, (SELECT COUNT(*) FROM inquiries) AS inq_cnt"
+      );
+      if (Number(fastCheck.rows[0]?.admin_cnt || 0) >= 7) {
+        return;
       }
-    } else if (!isServerlessRuntime) {
-      console.warn('⚡ PostgreSQL unreachable. Switching to local persistent SQLite:', firstErr.message);
-      useSqlite = true;
-    } else {
-      throw firstErr;
+    } catch (fastErr) {
+      if (
+        !isServerlessRuntime &&
+        (fastErr.code === 'ENOTFOUND' ||
+          fastErr.message?.includes('getaddrinfo') ||
+          fastErr.message?.includes('ECONNREFUSED'))
+      ) {
+        console.warn('⚡ PostgreSQL unreachable. Switching to local persistent SQLite:', fastErr.message);
+        useSqlite = true;
+      } else if (isServerlessRuntime && isTransientPgError(fastErr)) {
+        // Retry connection below if transient cold wake
+      }
+    }
+  }
+
+  if (!useSqlite) {
+    try {
+      const client = await pgPool.connect();
+      client.release();
+      console.log('✅ Connected to PostgreSQL database successfully!');
+    } catch (firstErr) {
+      if (isTransientPgError(firstErr)) {
+        await new Promise((r) => setTimeout(r, 400));
+        try {
+          const retryClient = await pgPool.connect();
+          retryClient.release();
+          console.log('✅ Connected to PostgreSQL database on retry!');
+        } catch (retryErr) {
+          if (isServerlessRuntime) {
+            throw retryErr;
+          }
+          console.warn('⚡ PostgreSQL unreachable. Switching to local persistent SQLite:', retryErr.message);
+          useSqlite = true;
+        }
+      } else if (!isServerlessRuntime) {
+        console.warn('⚡ PostgreSQL unreachable. Switching to local persistent SQLite:', firstErr.message);
+        useSqlite = true;
+      } else {
+        throw firstErr;
+      }
     }
   }
 
