@@ -1483,6 +1483,15 @@ const sendWelcome2027BookingEmail = async (booking, qrDataUrl) => {
                   <div style="font-size:12px;font-weight:700;color:#7a112c;">
                     Scan at Entry Gate • Keep this pass handy
                   </div>
+                  ${
+                    booking.qr_payload
+                      ? `<div style="margin-top:12px;">
+                          <a href="${booking.qr_payload}" target="_blank" style="display:inline-block;background-color:#7a112c;color:#fde68a;border:1.5px solid #f7d05b;text-decoration:none;padding:9px 18px;border-radius:999px;font-size:12px;font-weight:800;">
+                            📄 View Pass &amp; Download Ticket PDF
+                          </a>
+                        </div>`
+                      : ""
+                  }
                 </div>
 
                 <!-- CLEAN MINIMAL TICKET SUMMARY -->
