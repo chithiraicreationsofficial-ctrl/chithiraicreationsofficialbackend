@@ -134,6 +134,14 @@ function formatBookingRecord(row) {
   if (!row) return null;
   const adultCount = Number(row.adult_count || 0);
   const kidsCount = Number(row.kids_count || 0);
+  const paidKidsCount = Number(row.paid_kids_count || 0);
+  const rawFreeKids = Number(row.free_kids_count || 0);
+  const freeKidsCount =
+    paidKidsCount === 0 && rawFreeKids === 0 && kidsCount > 0 ? kidsCount : rawFreeKids;
+  const kidsUnitPrice =
+    row.kids_unit_price !== undefined && row.kids_unit_price !== null
+      ? Number(row.kids_unit_price)
+      : 799;
   const totalHeadcount = Number(row.total_headcount || adultCount + kidsCount);
   const adultsEntered = Number(row.adults_entered || 0);
   const kidsEntered = Number(row.kids_entered || 0);
@@ -147,6 +155,9 @@ function formatBookingRecord(row) {
     ...row,
     adult_count: adultCount,
     kids_count: kidsCount,
+    paid_kids_count: paidKidsCount,
+    free_kids_count: freeKidsCount,
+    kids_unit_price: kidsUnitPrice,
     total_headcount: totalHeadcount,
     adults_entered: adultsEntered,
     kids_entered: kidsEntered,
@@ -185,54 +196,112 @@ function verifyAnyAdmin(req, res, next) {
   return res.status(401).json({ success: false, message: 'Invalid or expired admin session' });
 }
 
-function calculateTierPricing(adultCount, kidsCount, customUnitPrice) {
-  const adults = Math.max(0, parseInt(adultCount, 10) || 0);
-  const kids = Math.max(0, parseInt(kidsCount, 10) || 0);
+const DEFAULT_KIDS_4_11_PRICE = 799;
 
-  let defaultRate = 0;
-  let tierLabel = 'Kids Only (Free)';
+function parseCustomPrice(raw) {
+  if (raw === undefined || raw === null || raw === '') return null;
+  const num = Number(raw);
+  return !Number.isNaN(num) && num >= 0 ? round2(num) : null;
+}
+
+function calculateTierPricing({
+  adultCount = 0,
+  paidKidsCount,
+  freeKidsCount,
+  kidsCount = 0,
+  customUnitPrice,
+  customKidsUnitPrice,
+}) {
+  const adults = Math.max(0, parseInt(adultCount, 10) || 0);
+  const hasSplitKids = paidKidsCount !== undefined || freeKidsCount !== undefined;
+  const paidKids = hasSplitKids ? Math.max(0, parseInt(paidKidsCount, 10) || 0) : 0;
+  const freeKids = hasSplitKids
+    ? Math.max(0, parseInt(freeKidsCount, 10) || 0)
+    : Math.max(0, parseInt(kidsCount, 10) || 0);
+  const totalKids = paidKids + freeKids;
+
+  let defaultAdultRate = 0;
+  let adultTierLabel = '';
 
   if (adults >= 20) {
-    defaultRate = 1700;
-    tierLabel = 'Group 20+ (₹1,700)';
+    defaultAdultRate = 1700;
+    adultTierLabel = 'Group 20+ (₹1,700)';
   } else if (adults >= 10) {
-    defaultRate = 1800;
-    tierLabel = 'Group 10+ (₹1,800)';
+    defaultAdultRate = 1800;
+    adultTierLabel = 'Group 10+ (₹1,800)';
   } else if (adults > 0) {
-    defaultRate = 1999;
-    tierLabel = 'Individual (₹1,999)';
+    defaultAdultRate = 1999;
+    adultTierLabel = 'Individual (₹1,999)';
   }
 
-  const parsedCustom =
-    customUnitPrice !== undefined && customUnitPrice !== null && customUnitPrice !== ''
-      ? Number(customUnitPrice)
-      : null;
+  const parsedCustomAdult = parseCustomPrice(customUnitPrice);
+  const useCustomAdult =
+    adults > 0 && parsedCustomAdult !== null && parsedCustomAdult !== defaultAdultRate;
+  const unitPrice = useCustomAdult ? parsedCustomAdult : defaultAdultRate;
 
-  const useCustom =
-    adults > 0 && parsedCustom !== null && !Number.isNaN(parsedCustom) && parsedCustom >= 0 && parsedCustom !== defaultRate;
-  const unitPrice = useCustom ? round2(parsedCustom) : defaultRate;
-  const finalTierLabel = useCustom ? `Custom Rate (₹${unitPrice})` : tierLabel;
+  const parsedCustomKids = parseCustomPrice(customKidsUnitPrice);
+  const useCustomKids =
+    paidKids > 0 && parsedCustomKids !== null && parsedCustomKids !== DEFAULT_KIDS_4_11_PRICE;
+  const kidsUnitPrice =
+    paidKids > 0
+      ? useCustomKids
+        ? parsedCustomKids
+        : DEFAULT_KIDS_4_11_PRICE
+      : DEFAULT_KIDS_4_11_PRICE;
+
+  const adultSubtotal = round2(adults * unitPrice);
+  const kidsSubtotal = round2(paidKids * kidsUnitPrice);
+  const baseAmount = round2(adultSubtotal + kidsSubtotal);
+
+  let finalTierLabel = 'Kids Only (Below 4 Free)';
+  if (useCustomAdult || useCustomKids) {
+    if (adults > 0 && paidKids > 0) {
+      finalTierLabel = `Custom Rate (A: ₹${unitPrice}, K: ₹${kidsUnitPrice})`;
+    } else if (paidKids > 0) {
+      finalTierLabel = `Custom Kids 4–11 (₹${kidsUnitPrice})`;
+    } else {
+      finalTierLabel = `Custom Rate (₹${unitPrice})`;
+    }
+  } else if (adults > 0) {
+    finalTierLabel =
+      paidKids > 0 ? `${adultTierLabel} + Kids 4–11 (₹${DEFAULT_KIDS_4_11_PRICE})` : adultTierLabel;
+  } else if (paidKids > 0) {
+    finalTierLabel = `Kids 4–11 (₹${DEFAULT_KIDS_4_11_PRICE})`;
+  }
 
   return {
     adults,
-    kids,
-    totalHeadcount: adults + kids,
+    kids: totalKids,
+    paidKids,
+    freeKids,
+    totalHeadcount: adults + totalKids,
     unitPrice,
+    kidsUnitPrice,
     pricingTier: finalTierLabel,
-    baseAmount: round2(adults * unitPrice),
+    baseAmount,
   };
 }
 
 function calculateBilling({
   adultCount,
+  paidKidsCount,
+  freeKidsCount,
   kidsCount,
   customUnitPrice,
+  customKidsUnitPrice,
   discountMode = 'percent',
   discountPercent = 0,
   discountAmount = 0,
   gstPercent = 0,
 }) {
-  const tier = calculateTierPricing(adultCount, kidsCount, customUnitPrice);
+  const tier = calculateTierPricing({
+    adultCount,
+    paidKidsCount,
+    freeKidsCount,
+    kidsCount,
+    customUnitPrice,
+    customKidsUnitPrice,
+  });
   const base = tier.baseAmount;
 
   let discPct = Math.max(0, Number(discountPercent) || 0);
@@ -340,10 +409,11 @@ router.get('/pricing-config', verifyAnyAdmin, (req, res) => {
       eventName: 'Ready Ah Maame – Welcome 2027',
       eventDate: '2026-12-31',
       venue: 'Party Hall, Madurai',
-      kidsFreeAgeRange: 'Age 4 - 10',
-      adultMinAge: 11,
+      kidsFreeAgeRange: 'Below Age 4',
+      kidsPaidTier: { ageRange: 'Age 4 - 11', price: 799, label: 'Kids (Age 4 - 11)' },
+      adultMinAge: 12,
       tiers: {
-        individual: { min: 1, max: 9, price: 1999, label: 'Age 11+ (1-9 Tickets)' },
+        individual: { min: 1, max: 9, price: 1999, label: 'Age 12+ (1-9 Tickets)' },
         group10: { min: 10, max: 19, price: 1800, label: 'Group of 10+ Tickets' },
         group20: { min: 20, max: null, price: 1700, label: 'Group of 20+ Tickets' },
       },
@@ -396,7 +466,9 @@ router.get('/registrations', verifyAnyAdmin, async (req, res) => {
       } else if (pricingTier === 'group20') {
         conditions.push(`pricing_tier LIKE 'Group 20+%'`);
       } else if (pricingTier === 'kids_free') {
-        conditions.push(`pricing_tier LIKE 'Kids Only%'`);
+        conditions.push(`(pricing_tier LIKE 'Kids Only%' OR (free_kids_count > 0 AND adult_count = 0 AND paid_kids_count = 0))`);
+      } else if (pricingTier === 'kids_799') {
+        conditions.push(`(pricing_tier LIKE 'Kids 4%' OR paid_kids_count > 0)`);
       } else if (pricingTier === 'custom') {
         conditions.push(`pricing_tier LIKE 'Custom%'`);
       }
@@ -435,7 +507,7 @@ router.get('/registrations', verifyAnyAdmin, async (req, res) => {
 
     const summaryOnly = req.query.summaryOnly === '1' || req.query.summaryOnly === 'true';
     const listColumns = summaryOnly
-      ? 'id, booking_id, name, email, phone, guest_type, adult_count, kids_count, total_headcount, pricing_tier, unit_price, base_amount, discount_percent, discount_amount, taxable_amount, gst_percent, gst_amount, total_amount, payment_method, payment_status, entry_status, adults_entered, kids_entered, entry_logs, email_sent, email_error, created_by, created_at'
+      ? 'id, booking_id, name, email, phone, guest_type, adult_count, kids_count, paid_kids_count, free_kids_count, kids_unit_price, total_headcount, pricing_tier, unit_price, base_amount, discount_percent, discount_amount, taxable_amount, gst_percent, gst_amount, total_amount, payment_method, payment_status, entry_status, adults_entered, kids_entered, entry_logs, email_sent, email_error, created_by, created_at'
       : '*';
 
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
@@ -453,7 +525,8 @@ router.get('/registrations', verifyAnyAdmin, async (req, res) => {
       const [recRes, sumRes] = await Promise.all([
         pool.query(`SELECT ${listColumns} FROM welcome2027_registrations ${whereClause} ORDER BY id DESC`, params),
         pool.query(
-          `SELECT adult_count, kids_count, total_headcount, adults_entered, kids_entered,
+          `SELECT adult_count, kids_count, paid_kids_count, free_kids_count, kids_unit_price,
+                  total_headcount, adults_entered, kids_entered,
                   base_amount, discount_amount, gst_amount, total_amount,
                   payment_status, entry_status, email_sent, entry_logs
            FROM welcome2027_registrations`
@@ -496,6 +569,8 @@ router.get('/registrations', verifyAnyAdmin, async (req, res) => {
         totalBookings: list.length,
         totalAdults: list.reduce((s, r) => s + r.adult_count, 0),
         totalKids: list.reduce((s, r) => s + r.kids_count, 0),
+        totalPaidKids: list.reduce((s, r) => s + (r.paid_kids_count || 0), 0),
+        totalFreeKids: list.reduce((s, r) => s + (r.free_kids_count || 0), 0),
         totalHeadcount: list.reduce((s, r) => s + r.total_headcount, 0),
         totalGuestsEntered: list.reduce((s, r) => s + r.total_entered, 0),
         totalGuestsRemaining: list.reduce((s, r) => s + r.total_remaining, 0),
@@ -537,7 +612,10 @@ router.post('/registrations', verifyAnyAdmin, handleOptionalUpload, async (req, 
       guestType,
       adultCount = 0,
       kidsCount = 0,
+      paidKidsCount,
+      freeKidsCount,
       customUnitPrice,
+      customKidsUnitPrice,
       discountMode = 'percent',
       discountPercent = 0,
       discountAmount = 0,
@@ -572,10 +650,16 @@ router.post('/registrations', verifyAnyAdmin, handleOptionalUpload, async (req, 
     }
 
     const adults = Math.max(0, parseInt(adultCount, 10) || 0);
-    const kids = Math.max(0, parseInt(kidsCount, 10) || 0);
+    const hasSplitKids = paidKidsCount !== undefined || freeKidsCount !== undefined;
+    const paidKids = hasSplitKids ? Math.max(0, parseInt(paidKidsCount, 10) || 0) : 0;
+    const freeKids = hasSplitKids
+      ? Math.max(0, parseInt(freeKidsCount, 10) || 0)
+      : Math.max(0, parseInt(kidsCount, 10) || 0);
+    const kids = paidKids + freeKids;
+
     if (adults + kids <= 0) {
       if (req.file) fs.unlink(req.file.path, () => {});
-      return res.status(400).json({ success: false, message: 'Select at least 1 Adult (11+) or Kid (4-10)' });
+      return res.status(400).json({ success: false, message: 'Select at least 1 Adult (12+) or Kid' });
     }
 
     if (String(paymentMethod).toUpperCase() === 'UPI' && !req.file) {
@@ -586,8 +670,11 @@ router.post('/registrations', verifyAnyAdmin, handleOptionalUpload, async (req, 
 
     const billing = calculateBilling({
       adultCount: adults,
+      paidKidsCount: paidKids,
+      freeKidsCount: freeKids,
       kidsCount: kids,
       customUnitPrice,
+      customKidsUnitPrice,
       discountMode,
       discountPercent,
       discountAmount,
@@ -602,7 +689,7 @@ router.post('/registrations', verifyAnyAdmin, handleOptionalUpload, async (req, 
     await pool.query(
       `INSERT INTO welcome2027_registrations (
         booking_id, name, email, phone, guest_type,
-        adult_count, kids_count, total_headcount,
+        adult_count, kids_count, paid_kids_count, free_kids_count, kids_unit_price, total_headcount,
         pricing_tier, unit_price, base_amount,
         discount_percent, discount_amount, taxable_amount,
         gst_percent, gst_amount, total_amount,
@@ -611,13 +698,13 @@ router.post('/registrations', verifyAnyAdmin, handleOptionalUpload, async (req, 
         encrypted_token, qr_payload, qr_code, notes, created_by
       ) VALUES (
         $1, $2, $3, $4, $5,
-        $6, $7, $8,
-        $9, $10, $11,
+        $6, $7, $8, $9, $10, $11,
         $12, $13, $14,
         $15, $16, $17,
-        $18, $19, $20, 'BOOKED',
+        $18, $19, $20,
+        $21, $22, $23, 'BOOKED',
         0, 0, '[]',
-        $21, $22, $23, $24, $25
+        $24, $25, $26, $27, $28
       )`,
       [
         bookingId,
@@ -627,6 +714,9 @@ router.post('/registrations', verifyAnyAdmin, handleOptionalUpload, async (req, 
         resolvedType,
         billing.adults,
         billing.kids,
+        billing.paidKids,
+        billing.freeKids,
+        billing.kidsUnitPrice,
         billing.totalHeadcount,
         billing.pricingTier,
         billing.unitPrice,
@@ -969,7 +1059,7 @@ async function resolveAndServePass(rawIdentifier, res, isEncryptedQuery = false)
   }
 
   const found = await pool.query(
-    'SELECT booking_id, name, email, phone, guest_type, adult_count, kids_count, total_headcount, adults_entered, kids_entered, entry_logs, pricing_tier, total_amount, payment_method, payment_status, entry_status, encrypted_token, qr_payload, qr_code, verified_at, verified_by, created_at FROM welcome2027_registrations WHERE LOWER(booking_id) = LOWER($1) LIMIT 1',
+    'SELECT booking_id, name, email, phone, guest_type, adult_count, kids_count, paid_kids_count, free_kids_count, kids_unit_price, total_headcount, adults_entered, kids_entered, entry_logs, pricing_tier, total_amount, payment_method, payment_status, entry_status, encrypted_token, qr_payload, qr_code, verified_at, verified_by, created_at FROM welcome2027_registrations WHERE LOWER(booking_id) = LOWER($1) LIMIT 1',
     [resolvedBookingId]
   );
 
