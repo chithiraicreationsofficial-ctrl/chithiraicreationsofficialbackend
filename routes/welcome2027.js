@@ -154,6 +154,8 @@ function formatBookingRecord(row) {
       : 799;
   const isFreePass = resolveIsFreePass(row);
   const totalHeadcount = Number(row.total_headcount || adultCount + kidsCount);
+  const paidTicketCount = isFreePass ? 0 : adultCount + paidKidsCount;
+  const freeTicketCount = isFreePass ? totalHeadcount : freeKidsCount;
   const adultsEntered = Number(row.adults_entered || 0);
   const kidsEntered = Number(row.kids_entered || 0);
   const totalEntered = adultsEntered + kidsEntered;
@@ -170,6 +172,8 @@ function formatBookingRecord(row) {
     free_kids_count: freeKidsCount,
     kids_unit_price: kidsUnitPrice,
     is_free_pass: isFreePass,
+    paid_ticket_count: paidTicketCount,
+    free_ticket_count: freeTicketCount,
     total_headcount: totalHeadcount,
     adults_entered: adultsEntered,
     kids_entered: kidsEntered,
@@ -1137,7 +1141,7 @@ async function resolveAndServePass(rawIdentifier, res, isEncryptedQuery = false)
   }
 
   const found = await pool.query(
-    'SELECT booking_id, name, email, phone, guest_type, adult_count, kids_count, paid_kids_count, free_kids_count, kids_unit_price, is_free_pass, total_headcount, adults_entered, kids_entered, entry_logs, pricing_tier, total_amount, payment_method, payment_status, entry_status, encrypted_token, qr_payload, qr_code, verified_at, verified_by, created_at FROM welcome2027_registrations WHERE LOWER(booking_id) = LOWER($1) LIMIT 1',
+    'SELECT booking_id, name, email, phone, guest_type, adult_count, kids_count, paid_kids_count, free_kids_count, unit_price, kids_unit_price, base_amount, is_free_pass, total_headcount, adults_entered, kids_entered, entry_logs, pricing_tier, total_amount, payment_method, payment_status, entry_status, encrypted_token, qr_payload, qr_code, verified_at, verified_by, created_at FROM welcome2027_registrations WHERE LOWER(booking_id) = LOWER($1) LIMIT 1',
     [resolvedBookingId]
   );
 
