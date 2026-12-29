@@ -158,9 +158,23 @@ function formatBookingRecord(row) {
   const freeTicketCount = isFreePass ? totalHeadcount : freeKidsCount;
   const adultsEntered = Number(row.adults_entered || 0);
   const kidsEntered = Number(row.kids_entered || 0);
+  const rawPaidKidsEntered = Number(row.paid_kids_entered || 0);
+  const rawFreeKidsEntered = Number(row.free_kids_entered || 0);
+  const hasExplicitKidsEntered = rawPaidKidsEntered > 0 || rawFreeKidsEntered > 0;
+  const paidKidsEntered = hasExplicitKidsEntered
+    ? rawPaidKidsEntered
+    : Math.min(paidKidsCount, kidsEntered);
+  const freeKidsEntered = hasExplicitKidsEntered
+    ? rawFreeKidsEntered
+    : Math.max(0, kidsEntered - paidKidsEntered);
+
   const totalEntered = adultsEntered + kidsEntered;
   const adultsRemaining = Math.max(0, adultCount - adultsEntered);
   const kidsRemaining = Math.max(0, kidsCount - kidsEntered);
+  const paidKidsRemaining = Math.max(0, paidKidsCount - paidKidsEntered);
+  const freeKidsRemaining = Math.max(0, freeKidsCount - freeKidsEntered);
+  const paidTicketEntered = isFreePass ? 0 : adultsEntered + paidKidsEntered;
+  const freeTicketEntered = isFreePass ? totalEntered : freeKidsEntered;
   const totalRemaining = Math.max(0, totalHeadcount - totalEntered);
   const entryLogsParsed = parseEntryLogs(row.entry_logs);
 
@@ -177,9 +191,15 @@ function formatBookingRecord(row) {
     total_headcount: totalHeadcount,
     adults_entered: adultsEntered,
     kids_entered: kidsEntered,
+    paid_kids_entered: paidKidsEntered,
+    free_kids_entered: freeKidsEntered,
+    paid_ticket_entered: paidTicketEntered,
+    free_ticket_entered: freeTicketEntered,
     total_entered: totalEntered,
     adults_remaining: adultsRemaining,
     kids_remaining: kidsRemaining,
+    paid_kids_remaining: paidKidsRemaining,
+    free_kids_remaining: freeKidsRemaining,
     total_remaining: totalRemaining,
     entry_logs_parsed: entryLogsParsed,
   };
@@ -557,7 +577,7 @@ router.get('/registrations', verifyAnyAdmin, async (req, res) => {
 
     const summaryOnly = req.query.summaryOnly === '1' || req.query.summaryOnly === 'true';
     const listColumns = summaryOnly
-      ? 'id, booking_id, name, email, phone, guest_type, adult_count, kids_count, paid_kids_count, free_kids_count, kids_unit_price, is_free_pass, total_headcount, pricing_tier, unit_price, base_amount, discount_percent, discount_amount, taxable_amount, gst_percent, gst_amount, total_amount, payment_method, payment_status, entry_status, adults_entered, kids_entered, entry_logs, email_sent, email_error, created_by, created_at'
+      ? 'id, booking_id, name, email, phone, guest_type, adult_count, kids_count, paid_kids_count, free_kids_count, kids_unit_price, is_free_pass, total_headcount, pricing_tier, unit_price, base_amount, discount_percent, discount_amount, taxable_amount, gst_percent, gst_amount, total_amount, payment_method, payment_status, entry_status, adults_entered, kids_entered, paid_kids_entered, free_kids_entered, entry_logs, email_sent, email_error, created_by, created_at'
       : '*';
 
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
@@ -577,6 +597,7 @@ router.get('/registrations', verifyAnyAdmin, async (req, res) => {
         pool.query(
           `SELECT adult_count, kids_count, paid_kids_count, free_kids_count, kids_unit_price,
                   is_free_pass, pricing_tier, total_headcount, adults_entered, kids_entered,
+                  paid_kids_entered, free_kids_entered,
                   base_amount, discount_amount, gst_amount, total_amount,
                   payment_status, entry_status, email_sent, entry_logs
            FROM welcome2027_registrations`
@@ -890,7 +911,13 @@ router.post('/registrations', verifyAnyAdmin, handleOptionalUpload, async (req, 
 router.post('/registrations/:bookingId/checkin', verifyAnyAdmin, async (req, res) => {
   try {
     const { bookingId } = req.params;
-    const { enterAdults = 0, enterKids = 0, note = '' } = req.body || {};
+    const {
+      enterAdults = 0,
+      enterPaidKids,
+      enterFreeKids,
+      enterKids = 0,
+      note = '',
+    } = req.body || {};
 
     const found = await pool.query('SELECT * FROM welcome2027_registrations WHERE LOWER(booking_id) = LOWER($1) LIMIT 1', [bookingId]);
     if (!found.rows.length) {
@@ -899,7 +926,19 @@ router.post('/registrations/:bookingId/checkin', verifyAnyAdmin, async (req, res
 
     const booking = formatBookingRecord(found.rows[0]);
     const addAdults = Math.max(0, parseInt(enterAdults, 10) || 0);
-    const addKids = Math.max(0, parseInt(enterKids, 10) || 0);
+
+    const hasSplitKidInput = enterPaidKids !== undefined || enterFreeKids !== undefined;
+    let addPaidKids = 0;
+    let addFreeKids = 0;
+    if (hasSplitKidInput) {
+      addPaidKids = Math.max(0, parseInt(enterPaidKids, 10) || 0);
+      addFreeKids = Math.max(0, parseInt(enterFreeKids, 10) || 0);
+    } else {
+      const legacyKids = Math.max(0, parseInt(enterKids, 10) || 0);
+      addPaidKids = Math.min(booking.paid_kids_remaining, legacyKids);
+      addFreeKids = Math.max(0, legacyKids - addPaidKids);
+    }
+    const addKids = addPaidKids + addFreeKids;
 
     if (addAdults + addKids <= 0) {
       return res.status(400).json({ success: false, message: 'Enter at least 1 Adult or Kid checking in now' });
@@ -912,7 +951,20 @@ router.post('/registrations/:bookingId/checkin', verifyAnyAdmin, async (req, res
       });
     }
 
-    if (addKids > booking.kids_remaining) {
+    if (hasSplitKidInput) {
+      if (addPaidKids > booking.paid_kids_remaining) {
+        return res.status(400).json({
+          success: false,
+          message: `Only ${booking.paid_kids_remaining} Paid Kid (4–11) ticket(s) remaining for ${booking.booking_id}`,
+        });
+      }
+      if (addFreeKids > booking.free_kids_remaining) {
+        return res.status(400).json({
+          success: false,
+          message: `Only ${booking.free_kids_remaining} Free Kid (<4) ticket(s) remaining for ${booking.booking_id}`,
+        });
+      }
+    } else if (addKids > booking.kids_remaining) {
       return res.status(400).json({
         success: false,
         message: `Only ${booking.kids_remaining} Kid ticket(s) remaining for ${booking.booking_id}`,
@@ -920,13 +972,17 @@ router.post('/registrations/:bookingId/checkin', verifyAnyAdmin, async (req, res
     }
 
     const newAdultsEntered = booking.adults_entered + addAdults;
-    const newKidsEntered = booking.kids_entered + addKids;
+    const newPaidKidsEntered = booking.paid_kids_entered + addPaidKids;
+    const newFreeKidsEntered = booking.free_kids_entered + addFreeKids;
+    const newKidsEntered = newPaidKidsEntered + newFreeKidsEntered;
     const prevLogs = booking.entry_logs_parsed;
     const adminName = req.adminUser?.name || req.adminUser?.email || 'Admin';
 
     const waveEntry = {
       batch: prevLogs.length + 1,
       adults: addAdults,
+      paidKids: addPaidKids,
+      freeKids: addFreeKids,
       kids: addKids,
       total: addAdults + addKids,
       note: String(note || '').trim(),
@@ -942,10 +998,19 @@ router.post('/registrations/:bookingId/checkin', verifyAnyAdmin, async (req, res
 
     await pool.query(
       `UPDATE welcome2027_registrations
-       SET adults_entered = $1, kids_entered = $2, entry_logs = $3,
-           entry_status = $4, verified_by = $5, verified_at = NOW(), updated_at = NOW()
-       WHERE booking_id = $6`,
-      [newAdultsEntered, newKidsEntered, JSON.stringify(nextLogs), nextStatus, adminName, booking.booking_id]
+       SET adults_entered = $1, kids_entered = $2, paid_kids_entered = $3, free_kids_entered = $4,
+           entry_logs = $5, entry_status = $6, verified_by = $7, verified_at = NOW(), updated_at = NOW()
+       WHERE booking_id = $8`,
+      [
+        newAdultsEntered,
+        newKidsEntered,
+        newPaidKidsEntered,
+        newFreeKidsEntered,
+        JSON.stringify(nextLogs),
+        nextStatus,
+        adminName,
+        booking.booking_id,
+      ]
     );
 
     const updatedRes = await pool.query('SELECT * FROM welcome2027_registrations WHERE booking_id = $1 LIMIT 1', [booking.booking_id]);
@@ -1061,12 +1126,16 @@ router.patch('/registrations/:bookingId/status', verifyAnyAdmin, async (req, res
         updates.push(`adults_entered = $${params.length}`);
         params.push(current.kids_count);
         updates.push(`kids_entered = $${params.length}`);
+        params.push(current.paid_kids_count);
+        updates.push(`paid_kids_entered = $${params.length}`);
+        params.push(current.free_kids_count);
+        updates.push(`free_kids_entered = $${params.length}`);
         params.push(JSON.stringify(nextLogs));
         updates.push(`entry_logs = $${params.length}`);
         params.push(adminName);
         updates.push(`verified_by = $${params.length}, verified_at = NOW()`);
       } else if (normalized === 'BOOKED') {
-        updates.push("adults_entered = 0, kids_entered = 0, entry_logs = '[]', verified_by = '', verified_at = NULL");
+        updates.push("adults_entered = 0, kids_entered = 0, paid_kids_entered = 0, free_kids_entered = 0, entry_logs = '[]', verified_by = '', verified_at = NULL");
       }
     }
 
@@ -1141,7 +1210,7 @@ async function resolveAndServePass(rawIdentifier, res, isEncryptedQuery = false)
   }
 
   const found = await pool.query(
-    'SELECT booking_id, name, email, phone, guest_type, adult_count, kids_count, paid_kids_count, free_kids_count, unit_price, kids_unit_price, base_amount, is_free_pass, total_headcount, adults_entered, kids_entered, entry_logs, pricing_tier, total_amount, payment_method, payment_status, entry_status, encrypted_token, qr_payload, qr_code, verified_at, verified_by, created_at FROM welcome2027_registrations WHERE LOWER(booking_id) = LOWER($1) LIMIT 1',
+    'SELECT booking_id, name, email, phone, guest_type, adult_count, kids_count, paid_kids_count, free_kids_count, unit_price, kids_unit_price, base_amount, is_free_pass, total_headcount, adults_entered, kids_entered, paid_kids_entered, free_kids_entered, entry_logs, pricing_tier, total_amount, payment_method, payment_status, entry_status, encrypted_token, qr_payload, qr_code, verified_at, verified_by, created_at FROM welcome2027_registrations WHERE LOWER(booking_id) = LOWER($1) LIMIT 1',
     [resolvedBookingId]
   );
 

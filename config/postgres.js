@@ -204,7 +204,7 @@ async function initPostgres() {
   if (!useSqlite) {
     try {
       const fastCheck = await query(
-        "SELECT (SELECT COUNT(*) FROM admins) AS admin_cnt, (SELECT COUNT(*) FROM inquiries) AS inq_cnt, (SELECT COALESCE(MAX(paid_kids_count + free_kids_count + kids_unit_price + CASE WHEN is_free_pass THEN 1 ELSE 0 END), 0) FROM welcome2027_registrations) AS w27_schema_ok"
+        "SELECT (SELECT COUNT(*) FROM admins) AS admin_cnt, (SELECT COUNT(*) FROM inquiries) AS inq_cnt, (SELECT COALESCE(MAX(paid_kids_count + free_kids_count + kids_unit_price + paid_kids_entered + free_kids_entered + CASE WHEN is_free_pass THEN 1 ELSE 0 END), 0) FROM welcome2027_registrations) AS w27_schema_ok"
       );
       if (Number(fastCheck.rows[0]?.admin_cnt || 0) >= 7) {
         return;
@@ -364,6 +364,8 @@ async function initPostgres() {
       entry_status VARCHAR(50) NOT NULL DEFAULT 'BOOKED',
       adults_entered INTEGER NOT NULL DEFAULT 0,
       kids_entered INTEGER NOT NULL DEFAULT 0,
+      paid_kids_entered INTEGER NOT NULL DEFAULT 0,
+      free_kids_entered INTEGER NOT NULL DEFAULT 0,
       entry_logs TEXT DEFAULT '[]',
       encrypted_token TEXT DEFAULT '',
       qr_payload TEXT DEFAULT '',
@@ -391,6 +393,8 @@ async function initPostgres() {
     "ALTER TABLE welcome2027_registrations ADD COLUMN free_kids_count INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE welcome2027_registrations ADD COLUMN kids_unit_price NUMERIC(10,2) NOT NULL DEFAULT 799",
     "ALTER TABLE welcome2027_registrations ADD COLUMN is_free_pass BOOLEAN NOT NULL DEFAULT FALSE",
+    "ALTER TABLE welcome2027_registrations ADD COLUMN paid_kids_entered INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE welcome2027_registrations ADD COLUMN free_kids_entered INTEGER NOT NULL DEFAULT 0",
   ];
   for (const ddl of alterCols) {
     try { await query(ddl); } catch (_) {}
