@@ -130,6 +130,16 @@ function parseEntryLogs(raw) {
   }
 }
 
+function resolveIsFreePass(row) {
+  if (!row) return false;
+  return Boolean(
+    row.is_free_pass === true ||
+      row.is_free_pass === 1 ||
+      String(row.pricing_tier || '').toLowerCase().startsWith('free pass') ||
+      (Number(row.total_amount || 0) === 0 && Number(row.base_amount || 0) === 0)
+  );
+}
+
 function formatBookingRecord(row) {
   if (!row) return null;
   const adultCount = Number(row.adult_count || 0);
@@ -142,6 +152,7 @@ function formatBookingRecord(row) {
     row.kids_unit_price !== undefined && row.kids_unit_price !== null
       ? Number(row.kids_unit_price)
       : 799;
+  const isFreePass = resolveIsFreePass(row);
   const totalHeadcount = Number(row.total_headcount || adultCount + kidsCount);
   const adultsEntered = Number(row.adults_entered || 0);
   const kidsEntered = Number(row.kids_entered || 0);
@@ -158,6 +169,7 @@ function formatBookingRecord(row) {
     paid_kids_count: paidKidsCount,
     free_kids_count: freeKidsCount,
     kids_unit_price: kidsUnitPrice,
+    is_free_pass: isFreePass,
     total_headcount: totalHeadcount,
     adults_entered: adultsEntered,
     kids_entered: kidsEntered,
@@ -211,6 +223,7 @@ function calculateTierPricing({
   kidsCount = 0,
   customUnitPrice,
   customKidsUnitPrice,
+  isFreePass = false,
 }) {
   const adults = Math.max(0, parseInt(adultCount, 10) || 0);
   const hasSplitKids = paidKidsCount !== undefined || freeKidsCount !== undefined;
@@ -219,6 +232,21 @@ function calculateTierPricing({
     ? Math.max(0, parseInt(freeKidsCount, 10) || 0)
     : Math.max(0, parseInt(kidsCount, 10) || 0);
   const totalKids = paidKids + freeKids;
+
+  if (isFreePass) {
+    return {
+      adults,
+      kids: totalKids,
+      paidKids,
+      freeKids,
+      totalHeadcount: adults + totalKids,
+      unitPrice: 0,
+      kidsUnitPrice: 0,
+      pricingTier: 'Free Pass (₹0)',
+      baseAmount: 0,
+      isFreePass: true,
+    };
+  }
 
   let defaultAdultRate = 0;
   let adultTierLabel = '';
@@ -279,6 +307,7 @@ function calculateTierPricing({
     kidsUnitPrice,
     pricingTier: finalTierLabel,
     baseAmount,
+    isFreePass: false,
   };
 }
 
@@ -289,6 +318,7 @@ function calculateBilling({
   kidsCount,
   customUnitPrice,
   customKidsUnitPrice,
+  isFreePass = false,
   discountMode = 'percent',
   discountPercent = 0,
   discountAmount = 0,
@@ -301,7 +331,21 @@ function calculateBilling({
     kidsCount,
     customUnitPrice,
     customKidsUnitPrice,
+    isFreePass,
   });
+
+  if (isFreePass) {
+    return {
+      ...tier,
+      discountPercent: 0,
+      discountAmount: 0,
+      taxableAmount: 0,
+      gstPercent: 0,
+      gstAmount: 0,
+      totalAmount: 0,
+    };
+  }
+
   const base = tier.baseAmount;
 
   let discPct = Math.max(0, Number(discountPercent) || 0);
@@ -469,6 +513,8 @@ router.get('/registrations', verifyAnyAdmin, async (req, res) => {
         conditions.push(`(pricing_tier LIKE 'Kids Only%' OR (free_kids_count > 0 AND adult_count = 0 AND paid_kids_count = 0))`);
       } else if (pricingTier === 'kids_799') {
         conditions.push(`(pricing_tier LIKE 'Kids 4%' OR paid_kids_count > 0)`);
+      } else if (pricingTier === 'free_pass') {
+        conditions.push(`(is_free_pass = TRUE OR pricing_tier LIKE 'Free Pass%' OR (total_amount = 0 AND base_amount = 0))`);
       } else if (pricingTier === 'custom') {
         conditions.push(`pricing_tier LIKE 'Custom%'`);
       }
@@ -507,7 +553,7 @@ router.get('/registrations', verifyAnyAdmin, async (req, res) => {
 
     const summaryOnly = req.query.summaryOnly === '1' || req.query.summaryOnly === 'true';
     const listColumns = summaryOnly
-      ? 'id, booking_id, name, email, phone, guest_type, adult_count, kids_count, paid_kids_count, free_kids_count, kids_unit_price, total_headcount, pricing_tier, unit_price, base_amount, discount_percent, discount_amount, taxable_amount, gst_percent, gst_amount, total_amount, payment_method, payment_status, entry_status, adults_entered, kids_entered, entry_logs, email_sent, email_error, created_by, created_at'
+      ? 'id, booking_id, name, email, phone, guest_type, adult_count, kids_count, paid_kids_count, free_kids_count, kids_unit_price, is_free_pass, total_headcount, pricing_tier, unit_price, base_amount, discount_percent, discount_amount, taxable_amount, gst_percent, gst_amount, total_amount, payment_method, payment_status, entry_status, adults_entered, kids_entered, entry_logs, email_sent, email_error, created_by, created_at'
       : '*';
 
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
@@ -526,7 +572,7 @@ router.get('/registrations', verifyAnyAdmin, async (req, res) => {
         pool.query(`SELECT ${listColumns} FROM welcome2027_registrations ${whereClause} ORDER BY id DESC`, params),
         pool.query(
           `SELECT adult_count, kids_count, paid_kids_count, free_kids_count, kids_unit_price,
-                  total_headcount, adults_entered, kids_entered,
+                  is_free_pass, pricing_tier, total_headcount, adults_entered, kids_entered,
                   base_amount, discount_amount, gst_amount, total_amount,
                   payment_status, entry_status, email_sent, entry_logs
            FROM welcome2027_registrations`
@@ -556,6 +602,7 @@ router.get('/registrations', verifyAnyAdmin, async (req, res) => {
             booking_id: b.booking_id,
             name: b.name,
             phone: b.phone,
+            is_free_pass: b.is_free_pass,
             total_headcount: b.total_headcount,
             total_entered: b.total_entered,
             total_remaining: b.total_remaining,
@@ -565,8 +612,31 @@ router.get('/registrations', verifyAnyAdmin, async (req, res) => {
       });
       recentEntryWaves.sort((a, b) => new Date(b.verifiedAt || 0) - new Date(a.verifiedAt || 0));
 
+      const paidList = list.filter((r) => !r.is_free_pass);
+      const freePassList = list.filter((r) => r.is_free_pass);
+
       return {
         totalBookings: list.length,
+        paidBookings: paidList.length,
+        paidHeadcount: paidList.reduce((s, r) => s + r.total_headcount, 0),
+        paidAdults: paidList.reduce((s, r) => s + r.adult_count, 0),
+        paidKids: paidList.reduce((s, r) => s + r.kids_count, 0),
+        paidKids4To11: paidList.reduce((s, r) => s + (r.paid_kids_count || 0), 0),
+        paidBelow4Kids: paidList.reduce((s, r) => s + (r.free_kids_count || 0), 0),
+        paidGuestsEntered: paidList.reduce((s, r) => s + r.total_entered, 0),
+        paidGuestsRemaining: paidList.reduce((s, r) => s + r.total_remaining, 0),
+        paidAttendedCount: paidList.filter((r) => String(r.entry_status).toUpperCase() === 'ATTENDED').length,
+        paidPartialCount: paidList.filter((r) => String(r.entry_status).toUpperCase() === 'PARTIAL').length,
+
+        freePassBookings: freePassList.length,
+        freePassHeadcount: freePassList.reduce((s, r) => s + r.total_headcount, 0),
+        freePassAdults: freePassList.reduce((s, r) => s + r.adult_count, 0),
+        freePassKids: freePassList.reduce((s, r) => s + r.kids_count, 0),
+        freePassEntered: freePassList.reduce((s, r) => s + r.total_entered, 0),
+        freePassRemaining: freePassList.reduce((s, r) => s + r.total_remaining, 0),
+        freePassAttendedCount: freePassList.filter((r) => String(r.entry_status).toUpperCase() === 'ATTENDED').length,
+        freePassPartialCount: freePassList.filter((r) => String(r.entry_status).toUpperCase() === 'PARTIAL').length,
+
         totalAdults: list.reduce((s, r) => s + r.adult_count, 0),
         totalKids: list.reduce((s, r) => s + r.kids_count, 0),
         totalPaidKids: list.reduce((s, r) => s + (r.paid_kids_count || 0), 0),
@@ -616,6 +686,7 @@ router.post('/registrations', verifyAnyAdmin, handleOptionalUpload, async (req, 
       freeKidsCount,
       customUnitPrice,
       customKidsUnitPrice,
+      isFreePass = false,
       discountMode = 'percent',
       discountPercent = 0,
       discountAmount = 0,
@@ -626,6 +697,8 @@ router.post('/registrations', verifyAnyAdmin, handleOptionalUpload, async (req, 
       sendEmail = true,
     } = req.body;
 
+    const freePassFlag =
+      isFreePass === true || isFreePass === 'true' || isFreePass === 1 || isFreePass === '1';
     const shouldSendEmail = sendEmail === true || sendEmail === 'true';
 
     if (!name || !name.trim()) {
@@ -662,7 +735,7 @@ router.post('/registrations', verifyAnyAdmin, handleOptionalUpload, async (req, 
       return res.status(400).json({ success: false, message: 'Select at least 1 Adult (12+) or Kid' });
     }
 
-    if (String(paymentMethod).toUpperCase() === 'UPI' && !req.file) {
+    if (!freePassFlag && String(paymentMethod).toUpperCase() === 'UPI' && !req.file) {
       return res.status(400).json({ success: false, message: 'UPI payment screenshot is required when payment method is UPI' });
     }
 
@@ -675,11 +748,15 @@ router.post('/registrations', verifyAnyAdmin, handleOptionalUpload, async (req, 
       kidsCount: kids,
       customUnitPrice,
       customKidsUnitPrice,
+      isFreePass: freePassFlag,
       discountMode,
       discountPercent,
       discountAmount,
       gstPercent,
     });
+
+    const effectivePaymentMethod = freePassFlag ? paymentMethod || 'Complimentary' : paymentMethod || 'Cash';
+    const effectivePaymentStatus = freePassFlag ? 'PAID' : String(paymentStatus || 'PAID').toUpperCase();
 
     const resolvedType = resolveGuestType(guestType, adults, kids);
     const bookingId = await generateNextBookingId();
@@ -689,7 +766,7 @@ router.post('/registrations', verifyAnyAdmin, handleOptionalUpload, async (req, 
     await pool.query(
       `INSERT INTO welcome2027_registrations (
         booking_id, name, email, phone, guest_type,
-        adult_count, kids_count, paid_kids_count, free_kids_count, kids_unit_price, total_headcount,
+        adult_count, kids_count, paid_kids_count, free_kids_count, kids_unit_price, is_free_pass, total_headcount,
         pricing_tier, unit_price, base_amount,
         discount_percent, discount_amount, taxable_amount,
         gst_percent, gst_amount, total_amount,
@@ -698,13 +775,13 @@ router.post('/registrations', verifyAnyAdmin, handleOptionalUpload, async (req, 
         encrypted_token, qr_payload, qr_code, notes, created_by
       ) VALUES (
         $1, $2, $3, $4, $5,
-        $6, $7, $8, $9, $10, $11,
-        $12, $13, $14,
-        $15, $16, $17,
-        $18, $19, $20,
-        $21, $22, $23, 'BOOKED',
+        $6, $7, $8, $9, $10, $11, $12,
+        $13, $14, $15,
+        $16, $17, $18,
+        $19, $20, $21,
+        $22, $23, $24, 'BOOKED',
         0, 0, '[]',
-        $24, $25, $26, $27, $28
+        $25, $26, $27, $28, $29
       )`,
       [
         bookingId,
@@ -717,6 +794,7 @@ router.post('/registrations', verifyAnyAdmin, handleOptionalUpload, async (req, 
         billing.paidKids,
         billing.freeKids,
         billing.kidsUnitPrice,
+        billing.isFreePass,
         billing.totalHeadcount,
         billing.pricingTier,
         billing.unitPrice,
@@ -727,8 +805,8 @@ router.post('/registrations', verifyAnyAdmin, handleOptionalUpload, async (req, 
         billing.gstPercent,
         billing.gstAmount,
         billing.totalAmount,
-        paymentMethod || 'Cash',
-        String(paymentStatus || 'PAID').toUpperCase(),
+        effectivePaymentMethod,
+        effectivePaymentStatus,
         paymentScreenshotUrl,
         encryptedToken,
         qrPayload,
@@ -1059,7 +1137,7 @@ async function resolveAndServePass(rawIdentifier, res, isEncryptedQuery = false)
   }
 
   const found = await pool.query(
-    'SELECT booking_id, name, email, phone, guest_type, adult_count, kids_count, paid_kids_count, free_kids_count, kids_unit_price, total_headcount, adults_entered, kids_entered, entry_logs, pricing_tier, total_amount, payment_method, payment_status, entry_status, encrypted_token, qr_payload, qr_code, verified_at, verified_by, created_at FROM welcome2027_registrations WHERE LOWER(booking_id) = LOWER($1) LIMIT 1',
+    'SELECT booking_id, name, email, phone, guest_type, adult_count, kids_count, paid_kids_count, free_kids_count, kids_unit_price, is_free_pass, total_headcount, adults_entered, kids_entered, entry_logs, pricing_tier, total_amount, payment_method, payment_status, entry_status, encrypted_token, qr_payload, qr_code, verified_at, verified_by, created_at FROM welcome2027_registrations WHERE LOWER(booking_id) = LOWER($1) LIMIT 1',
     [resolvedBookingId]
   );
 
