@@ -1209,20 +1209,38 @@ async function resolveAndServePass(rawIdentifier, res, isEncryptedQuery = false)
     return res.status(404).json({ success: false, message: 'Invalid or corrupted encrypted booking pass token' });
   }
 
-  const found = await pool.query(
-    'SELECT booking_id, name, email, phone, guest_type, adult_count, kids_count, paid_kids_count, free_kids_count, unit_price, kids_unit_price, base_amount, is_free_pass, total_headcount, adults_entered, kids_entered, paid_kids_entered, free_kids_entered, entry_logs, pricing_tier, total_amount, payment_method, payment_status, entry_status, encrypted_token, qr_payload, qr_code, verified_at, verified_by, created_at FROM welcome2027_registrations WHERE LOWER(booking_id) = LOWER($1) LIMIT 1',
-    [resolvedBookingId]
+  const trimmedId = String(resolvedBookingId).trim();
+  const normalizedId = trimmedId.toLowerCase();
+  const passCols =
+    'booking_id, name, email, phone, guest_type, adult_count, kids_count, paid_kids_count, free_kids_count, unit_price, kids_unit_price, base_amount, is_free_pass, total_headcount, adults_entered, kids_entered, paid_kids_entered, free_kids_entered, entry_logs, pricing_tier, total_amount, payment_method, payment_status, entry_status, encrypted_token, qr_payload, verified_at, verified_by, created_at';
+
+  // Exact match hits booking_id UNIQUE B-tree index in O(1) without LOWER() full-table scan
+  let found = await pool.query(
+    `SELECT ${passCols} FROM welcome2027_registrations WHERE booking_id = $1 LIMIT 1`,
+    [normalizedId]
   );
+
+  if (!found.rows.length && trimmedId !== normalizedId) {
+    found = await pool.query(
+      `SELECT ${passCols} FROM welcome2027_registrations WHERE LOWER(booking_id) = LOWER($1) LIMIT 1`,
+      [trimmedId]
+    );
+  }
 
   if (!found.rows.length) {
     return res.status(404).json({ success: false, message: 'Booking ID not found' });
   }
 
-  const upgraded = await ensureEncryptedQR(found.rows[0]);
+  const row = found.rows[0];
+  const upgraded =
+    row.encrypted_token && String(row.qr_payload || '').includes('?a=')
+      ? row
+      : await ensureEncryptedQR(row);
+
   return res.json({
     success: true,
     data: {
-      booking: formatBookingRecord(upgraded),
+      booking: formatBookingRecord({ ...upgraded, qr_code: undefined }),
       decryptedFromToken,
     },
   });

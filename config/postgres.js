@@ -40,7 +40,7 @@ const pgPool = new Pool(
         connectionString,
         ssl: { rejectUnauthorized: false },
         max: isServerlessRuntime ? 3 : 10,
-        idleTimeoutMillis: isServerlessRuntime ? 5000 : 30000,
+        idleTimeoutMillis: isServerlessRuntime ? 60000 : 30000,
         connectionTimeoutMillis: 12000,
         keepAlive: true,
       }
@@ -52,7 +52,7 @@ const pgPool = new Pool(
         password: process.env.PG_PASSWORD,
         ssl: process.env.PG_SSL === 'false' ? false : { rejectUnauthorized: false },
         max: isServerlessRuntime ? 3 : 10,
-        idleTimeoutMillis: isServerlessRuntime ? 5000 : 30000,
+        idleTimeoutMillis: isServerlessRuntime ? 60000 : 30000,
         connectionTimeoutMillis: 12000,
         keepAlive: true,
       }
