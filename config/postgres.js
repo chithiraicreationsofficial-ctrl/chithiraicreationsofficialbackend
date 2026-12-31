@@ -411,6 +411,8 @@ async function initPostgres() {
     { name: "Super Admin", email: "superadmin@chithiraicreations.com", password: "SuperAdmin123!", role: "super_admin", phone: "+919876543210" },
     { name: "Event Manager 1", email: "manager1@chithiraicreations.com", password: "Manager1123!", role: "admin", phone: "+919876543211" },
     { name: "Ticket Counter 1", email: "counter1@chithiraicreations.com", password: "Counter1123!", role: "support", phone: "+919876543213" },
+    { name: "Ticket Counter 2", email: "counter2@chithiraicreations.com", password: "Counter2123!", role: "support", phone: "+919876543214" },
+    { name: "Ticket Counter 3", email: "counter3@chithiraicreations.com", password: "Counter3123!", role: "support", phone: "+919876543215" },
   ];
 
   for (const a of defaultAdmins) {
